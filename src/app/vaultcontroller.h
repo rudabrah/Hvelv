@@ -1,6 +1,8 @@
 #pragma once
 
 #include "importexport.h"
+#include "sqlstore.h"
+#include "storeopen.h"
 #include "vaultstore.h"
 
 #include <QFutureWatcher>
@@ -171,6 +173,16 @@ public:
     Q_INVOKABLE void addSqlConnection(const QString &name, const QString &server, const QString &database,
                                       const QString &password, bool create);
     Q_INVOKABLE void unlockConnection(const QString &key, const QString &password);
+    // Felles database: opprett (du blir første medlem) eller bli med (registrer deg og vent på
+    // godkjenning). Nøkkelparet lagres kryptert i hoveddatabasen. Resultat -> connectionFinished.
+    Q_INVOKABLE void addSharedConnection(const QString &name, const QString &server, const QString &database,
+                                         const QString &displayName, bool create);
+    Q_INVOKABLE void retryConnection(const QString &key); // f.eks. etter at du er godkjent
+    Q_INVOKABLE void refreshMembers(const QString &key);
+    // Medlemmer i en åpen felles database: [{id, displayName, login, fingerprint, approved, isMe, registeredAt}]
+    Q_INVOKABLE QVariantList members(const QString &key);
+    // Godkjenner bare hvis fingeravtrykket fortsatt er det brukeren har sammenlignet.
+    Q_INVOKABLE bool approveMember(const QString &key, const QString &memberId, const QString &fingerprint);
     Q_INVOKABLE bool removeConnection(const QString &key); // sletter ikke selve databasen
     Q_INVOKABLE QString displayPath(const QUrl &file) const;
     // Kopierer (eller flytter) en oppføring til en annen åpen database. Returnerer ny id.
@@ -250,6 +262,9 @@ private:
         std::shared_ptr<hvelv::VaultStore> store; // null = ikke åpnet (se error)
         QString error;
         bool opening = false;
+        bool shared = false;   // felles database (åpnes med nøkkelpar, ikke passord)
+        bool pending = false;  // felles: venter på godkjenning
+        QString fingerprint;   // felles: fingeravtrykket til din nøkkel
     };
     static const QString MainKey;
     static QString sourceKeyOf(const QString &id);
@@ -267,6 +282,12 @@ private:
     void startMain(std::shared_ptr<hvelv::VaultStore> store);
     void openSource(const QString &key, const QByteArray &password, bool create,
                     const std::function<void(bool, const QString &)> &done);
+    void openShared(const QString &key, const hvelv::SharedIdentity &identity,
+                    const std::function<void(bool, const QString &)> &done);
+    static hvelv::SharedIdentity identityOf(const QJsonObject &connection);
+    // Åpner med opener i en arbeidstråd (passord eller nøkkelpar).
+    void openSourceWith(const QString &key, std::function<hvelv::OpenedStore()> opener,
+                        const std::function<void(bool, const QString &)> &done);
     void addConnection(const QString &name, const QString &location, const QString &password, bool create);
     bool updateConnections(const std::function<void(QJsonArray &)> &fn);
     void rebuildMerged();

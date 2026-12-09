@@ -12,6 +12,7 @@
 
 #include "entryfiltermodel.h"
 #include "entrymodel.h"
+#include "crypto.h"
 #include "sqlstore.h"
 #include "storeopen.h"
 
@@ -115,6 +116,9 @@ QVariantList VaultController::sources() const
             {QStringLiteral("opening"), s.opening},
             {QStringLiteral("error"), s.error},
             {QStringLiteral("count"), s.store ? int(s.store->data().entries.size()) : 0},
+            {QStringLiteral("shared"), s.shared},
+            {QStringLiteral("pending"), s.pending},
+            {QStringLiteral("fingerprint"), s.fingerprint},
         };
     }
     return out;
@@ -280,8 +284,12 @@ void VaultController::startMain(std::shared_ptr<VaultStore> store)
         s.location = c.value(QStringLiteral("location")).toString();
         if (s.key.isEmpty() || s.key.contains(QLatin1Char(':')) || source(s.key))
             continue;
+        s.shared = c.value(QStringLiteral("kind")).toString() == QLatin1String("shared");
         m_sources << s;
-        openSource(s.key, c.value(QStringLiteral("password")).toString().toUtf8(), false, {});
+        if (s.shared)
+            openShared(s.key, identityOf(c), {});
+        else
+            openSource(s.key, c.value(QStringLiteral("password")).toString().toUtf8(), false, {});
     }
     emit sourcesChanged();
 }
@@ -289,12 +297,31 @@ void VaultController::startMain(std::shared_ptr<VaultStore> store)
 void VaultController::openSource(const QString &key, const QByteArray &password, bool create,
                                  const std::function<void(bool, const QString &)> &done)
 {
+    const Source *s = source(key);
+    if (!s)
+        return;
+    const QString location = s->location;
+    openSourceWith(key, [location, password, create] { return openStore(location, password, create); }, done);
+}
+
+void VaultController::openShared(const QString &key, const SharedIdentity &identity,
+                                 const std::function<void(bool, const QString &)> &done)
+{
+    const Source *s = source(key);
+    if (!s)
+        return;
+    const QString location = s->location;
+    openSourceWith(key, [location, identity] { return openSharedStore(location, identity); }, done);
+}
+
+void VaultController::openSourceWith(const QString &key, std::function<OpenedStore()> opener,
+                                     const std::function<void(bool, const QString &)> &done)
+{
     Source *s = source(key);
     if (!s)
         return;
     s->opening = true;
     s->error.clear();
-    const QString location = s->location;
     const int generation = m_generation;
 
     auto *watcher = new QFutureWatcher<OpenedStore>(this);
@@ -305,6 +332,7 @@ void VaultController::openSource(const QString &key, const QByteArray &password,
         if (generation != m_generation || !s)
             return; // låst eller fjernet i mellomtiden
         s->opening = false;
+        s->pending = r.result.error == VaultStore::Error::NotApproved;
         if (r.result.ok()) {
             s->store = std::move(r.store);
             s->error.clear();
@@ -321,7 +349,18 @@ void VaultController::openSource(const QString &key, const QByteArray &password,
         if (done)
             done(r.result.ok(), r.result.message);
     });
-    watcher->setFuture(QtConcurrent::run([location, password, create] { return openStore(location, password, create); }));
+    watcher->setFuture(QtConcurrent::run(std::move(opener)));
+}
+
+// Nøkkelparet til en felles database, slik det står i tilkoblingslisten.
+SharedIdentity VaultController::identityOf(const QJsonObject &connection)
+{
+    SharedIdentity id;
+    id.memberId = connection.value(QStringLiteral("memberId")).toString();
+    id.secretKey = QByteArray::fromBase64(connection.value(QStringLiteral("secretKey")).toString().toLatin1());
+    if (id.secretKey.size() == crypto::KeySize)
+        id.publicKey = crypto::publicKeyOf(id.secretKey);
+    return id;
 }
 
 // Lagrer tilkoblingslisten i hoveddatabasen. fn endrer listen.
@@ -416,6 +455,10 @@ void VaultController::unlockConnection(const QString &key, const QString &passwo
     Source *s = source(key);
     if (!s || key == MainKey || s->store || s->opening)
         return;
+    if (s->shared) {
+        retryConnection(key);
+        return;
+    }
     openSource(key, password.toUtf8(), false, [this, key, password](bool ok, const QString &message) {
         if (!ok) {
             emit connectionFinished(false, message);
@@ -433,6 +476,184 @@ void VaultController::unlockConnection(const QString &key, const QString &passwo
         });
         emit connectionFinished(true, QStringLiteral("«%1» er låst opp.").arg(sourceName(key)));
     });
+}
+
+void VaultController::addSharedConnection(const QString &name, const QString &server, const QString &database,
+                                          const QString &displayName, bool create)
+{
+    if (!isUnlocked())
+        return;
+    const SqlLocation loc{server.trimmed(), database.trimmed()};
+    if (loc.server.isEmpty() || !SqlLocation::isValidDatabaseName(loc.database)) {
+        emit connectionFinished(false, QStringLiteral("Oppgi server og et gyldig databasenavn (bokstaver, tall, _ og -)."));
+        return;
+    }
+    const QString location = loc.toString();
+    const QString normalized = normalizedLocation(location);
+    for (const auto &s : std::as_const(m_sources)) {
+        if (normalizedLocation(s.location) == normalized) {
+            emit connectionFinished(false, QStringLiteral("«%1» er allerede i listen.").arg(s.name));
+            return;
+        }
+    }
+
+    Source s;
+    s.key = newUuid();
+    s.name = name.trimmed().isEmpty() ? loc.database : name.trimmed();
+    s.location = location;
+    s.shared = true;
+    s.opening = true;
+    m_sources << s;
+    emit sourcesChanged();
+
+    // Opprett/registrer i en arbeidstråd; nøkkelparet kommer tilbake sammen med resultatet.
+    struct Outcome
+    {
+        OpenedStore opened;
+        SharedIdentity identity;
+    };
+    const QString key = s.key;
+    const int generation = m_generation;
+    auto *watcher = new QFutureWatcher<Outcome>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, key, generation, create] {
+        Outcome o = watcher->result();
+        watcher->deleteLater();
+        Source *src = source(key);
+        if (generation != m_generation || !src)
+            return;
+        src->opening = false;
+        const bool registered = o.opened.result.ok() || o.opened.result.error == VaultStore::Error::NotApproved;
+        if (registered) {
+            const QString n = src->name;
+            const QString loc = src->location;
+            const QJsonObject entry{{"id", key},
+                                    {"name", n},
+                                    {"location", loc},
+                                    {"kind", "shared"},
+                                    {"memberId", o.identity.memberId},
+                                    {"secretKey", QString::fromLatin1(o.identity.secretKey.toBase64())}};
+            crypto::wipe(o.identity.secretKey);
+            if (updateConnections([&](QJsonArray &list) { list.append(entry); })) {
+                src = source(key);
+                src->fingerprint = crypto::fingerprint(o.identity.publicKey);
+                if (o.opened.result.ok()) {
+                    src->store = std::move(o.opened.store);
+                    rebuildMerged();
+                    refreshModels();
+                    emit connectionFinished(true, create ? QStringLiteral("Felles database «%1» er opprettet.").arg(n)
+                                                         : QStringLiteral("«%1» er lagt til.").arg(n));
+                } else {
+                    src->pending = true;
+                    src->error = o.opened.result.message;
+                    emit sourcesChanged();
+                    emit connectionFinished(true, QStringLiteral("Du er registrert i «%1». Be et medlem godkjenne deg "
+                                                                 "og sammenlign fingeravtrykket %2.")
+                                                      .arg(n, src->fingerprint));
+                }
+                return;
+            }
+        }
+        const QString why = registered ? m_error : o.opened.result.message;
+        m_sources.removeIf([&](const Source &x) { return x.key == key; });
+        rebuildMerged();
+        refreshModels();
+        emit connectionFinished(false, why);
+    });
+    const QString who = displayName;
+    watcher->setFuture(QtConcurrent::run([loc, who, create]() -> Outcome {
+        Outcome o;
+        if (create) {
+            auto r = SqlStore::createShared(loc, who, o.identity);
+            o.opened.result = r.result;
+            o.opened.store = std::move(r.store);
+            o.opened.rejected = r.rejected;
+            return o;
+        }
+        o.opened.result = SqlStore::registerMember(loc, who, o.identity);
+        if (o.opened.result.ok())
+            o.opened = openSharedStore(loc.toString(), o.identity); // NotApproved forventet
+        return o;
+    }));
+}
+
+void VaultController::retryConnection(const QString &key)
+{
+    Source *s = source(key);
+    if (!s || key == MainKey || s->store || s->opening)
+        return;
+    if (!s->shared) {
+        emit sourcesChanged();
+        return;
+    }
+    SharedIdentity identity;
+    for (const auto &v : m_merged.settings.value(ConnectionsKey).toArray())
+        if (v.toObject().value(QStringLiteral("id")).toString() == key)
+            identity = identityOf(v.toObject());
+    emit sourcesChanged();
+    openShared(key, identity, [this, key](bool ok, const QString &message) {
+        emit connectionFinished(ok, ok ? QStringLiteral("«%1» er åpnet.").arg(sourceName(key)) : message);
+    });
+}
+
+QVariantList VaultController::members(const QString &key)
+{
+    QVariantList out;
+    const Source *s = source(key);
+    const auto *store = s ? dynamic_cast<SqlStore *>(s->store.get()) : nullptr;
+    if (!store || !store->isShared())
+        return out;
+    for (const Member &m : store->members()) {
+        if (!m.active)
+            continue;
+        out << QVariantMap{
+            {QStringLiteral("id"), m.id},
+            {QStringLiteral("displayName"), m.displayName},
+            {QStringLiteral("login"), m.login},
+            {QStringLiteral("fingerprint"), m.fingerprint()},
+            {QStringLiteral("approved"), m.approved},
+            {QStringLiteral("isMe"), m.id == store->memberId()},
+            {QStringLiteral("registeredAt"), m.registeredAt.toLocalTime()},
+            {QStringLiteral("approvedBy"), m.approvedBy},
+        };
+    }
+    return out;
+}
+
+void VaultController::refreshMembers(const QString &key)
+{
+    Source *s = source(key);
+    auto *store = s ? dynamic_cast<SqlStore *>(s->store.get()) : nullptr;
+    if (!store || !store->isShared())
+        return;
+    if (const auto r = store->refreshMembers(); !r.ok())
+        setError(QStringLiteral("Kunne ikke hente medlemmer: %1").arg(r.message));
+    emit sourcesChanged();
+}
+
+bool VaultController::approveMember(const QString &key, const QString &memberId, const QString &fingerprint)
+{
+    Source *s = source(key);
+    auto *store = s ? dynamic_cast<SqlStore *>(s->store.get()) : nullptr;
+    if (!store || !store->isShared())
+        return false;
+    QByteArray publicKey;
+    for (const Member &m : store->members())
+        if (m.id == memberId)
+            publicKey = m.publicKey;
+    // Godkjenn bare nøkkelen brukeren faktisk har sett fingeravtrykket til.
+    if (publicKey.isEmpty() || crypto::fingerprint(publicKey) != fingerprint) {
+        setError(QStringLiteral("Fingeravtrykket stemmer ikke lenger. Oppdater listen og sammenlign på nytt."));
+        return false;
+    }
+    const auto r = store->approveMember(memberId, publicKey);
+    if (!r.ok()) {
+        setError(QStringLiteral("Kunne ikke godkjenne: %1").arg(r.message));
+        refreshMembers(key);
+        return false;
+    }
+    emit sourcesChanged();
+    emit toast(QStringLiteral("Medlemmet er godkjent."));
+    return true;
 }
 
 bool VaultController::removeConnection(const QString &key)

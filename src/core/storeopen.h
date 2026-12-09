@@ -17,6 +17,10 @@ struct OpenedStore
 // Treg (Argon2): kjør utenfor GUI-tråden.
 OpenedStore openStore(const QString &location, const QByteArray &password, bool create);
 
+struct SharedIdentity;
+// Åpner en felles database med medlemmets nøkkelpar. Error::NotApproved = venter på godkjenning.
+OpenedStore openSharedStore(const QString &location, const SharedIdentity &identity);
+
 // Lesbar beskrivelse av plasseringen, f.eks. "Hvelv på localhost (SQL Server)".
 QString describeLocation(const QString &location);
 

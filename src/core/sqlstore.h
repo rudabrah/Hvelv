@@ -3,9 +3,13 @@
 #include "crypto.h"
 #include "vaultstore.h"
 
+#include <QDateTime>
 #include <QHash>
+#include <functional>
 #include <memory>
 #include <optional>
+
+class QSqlDatabase;
 
 namespace hvelv {
 
@@ -25,8 +29,37 @@ struct SqlLocation
     QString odbcConnectionString(const QString &databaseOverride = {}) const;
 };
 
+// Et medlems tilgang til en felles database. Lagres (med den private nøkkelen) kryptert i
+// medlemmets personlige database.
+struct SharedIdentity
+{
+    QString memberId;
+    QByteArray secretKey; // X25519
+    QByteArray publicKey;
+
+    bool isValid() const;
+};
+
+// Et medlem slik det står i hv.Members.
+struct Member
+{
+    QString id;
+    QString login;       // SUSER_SNAME() ved registrering
+    QString displayName;
+    QByteArray publicKey;
+    bool approved = false;
+    bool active = true;
+    QDateTime registeredAt;
+    QString approvedBy;
+
+    QString fingerprint() const;
+};
+
 // Hvelv i en SQL Server-database (skjema i sql/v1.sql). Hemmeligheter krypteres her før de
 // sendes til databasen; metadata ligger i klartekst og er bundet til hemmelighetene som AD.
+//
+// To typer: personlig (databasenøkkelen er pakket inn med hovedpassordet) og felles
+// (sql/shared.sql: nøkkelen er pakket inn til hvert medlems offentlige nøkkel).
 //
 // Hver operasjon åpner sin egen tilkobling, så objektet kan brukes fra én tråd om gangen,
 // men ikke nødvendigvis den samme (åpning skjer i en arbeidstråd, lagring i GUI-tråden).
@@ -48,6 +81,15 @@ public:
                              const crypto::KdfParams &params = {});
     static OpenResult open(const SqlLocation &location, const QByteArray &masterPassword);
 
+    // Felles database. Den som oppretter, blir første (godkjente) medlem; identity fylles ut.
+    static OpenResult createShared(const SqlLocation &location, const QString &displayName,
+                                   SharedIdentity &identity);
+    // Nytt medlem: lager nøkkelpar og registrerer det. Må godkjennes av et medlem før openShared.
+    static Result registerMember(const SqlLocation &location, const QString &displayName,
+                                 SharedIdentity &identity);
+    // Error::NotApproved hvis medlemmet venter på godkjenning.
+    static OpenResult openShared(const SqlLocation &location, const SharedIdentity &identity);
+
     ~SqlStore() override;
 
     Kind kind() const override { return Kind::SqlServer; }
@@ -57,8 +99,23 @@ public:
     Result apply(const ChangeSet &changes) override;
     Result changePassword(const QByteArray &current, const QByteArray &next) override;
 
+    // Felles database
+    bool isShared() const { return !m_memberId.isEmpty(); }
+    QString memberId() const { return m_memberId; }
+    const QList<Member> &members() const { return m_members; }
+    Result refreshMembers();
+    // Pakker inn databasenøkkelen til medlemmet. publicKey er nøkkelen brukeren har sammenlignet
+    // fingeravtrykket for; er den byttet ut i databasen i mellomtiden, avvises godkjenningen.
+    Result approveMember(const QString &memberId, const QByteArray &publicKey);
+
 private:
     SqlStore() = default;
+    // Oppretter databasen med skriptene; initKeys lagrer nøkkelinformasjonen i samme transaksjon
+    // som Meta (etter at m_databaseId og m_key er satt).
+    static OpenResult createDatabase(const SqlLocation &location, const char *kind, const QStringList &scripts,
+                                     const std::function<Result(QSqlDatabase &, SqlStore &)> &initKeys);
+    // Leser innstillinger, kontakter, koblinger, vedlegg og oppføringer med m_key.
+    Result loadContent(const QSqlDatabase &db, const QByteArray &settingsPayload, QStringList &rejected);
 
     SqlLocation m_location;
     QByteArray m_databaseId;
@@ -67,6 +124,8 @@ private:
     VaultData m_data;
     QHash<QString, QByteArray> m_entryRowVer;
     QHash<QString, QByteArray> m_contactRowVer;
+    QString m_memberId;     // tom for personlig database
+    QList<Member> m_members;
 };
 
 } // namespace hvelv

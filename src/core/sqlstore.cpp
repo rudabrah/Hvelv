@@ -19,6 +19,7 @@ namespace {
 
 const QString Prefix = QStringLiteral("sqlserver://");
 constexpr char KindPersonal[] = "personal";
+constexpr char KindShared[] = "shared";
 
 // Samme grenser som for filer: en manipulert database skal ikke kunne kreve gigabytes minne.
 constexpr quint32 MaxMemoryKiB = 1024 * 1024;
@@ -274,14 +275,22 @@ Result readMeta(const QSqlDatabase &db, Meta &m)
     m.keyGeneration = int(num("KeyGeneration"));
     m.wrappedKey = QByteArray::fromBase64(v.value(QStringLiteral("WrappedKey")).toLatin1());
     m.settings = QByteArray::fromBase64(v.value(QStringLiteral("Settings")).toLatin1());
-    if (!ok || m.databaseId.isEmpty() || m.salt.size() != crypto::SaltSize
-        || v.value(QStringLiteral("KdfAlgorithm")) != QLatin1String("argon2id"))
+    const bool shared = m.kind == QLatin1String(KindShared);
+    if (shared)
+        ok = true; // felles database har ingen KDF-parametre (num() over feiler på dem)
+    m.schemaVersion = v.value(QStringLiteral("SchemaVersion")).toInt();
+    m.keyGeneration = v.value(QStringLiteral("KeyGeneration")).toInt();
+    if (m.schemaVersion < 1 || m.keyGeneration < 1 || m.databaseId.isEmpty())
         return {Error::BadFormat, QStringLiteral("Hvelv-oppsettet i databasen er ufullstendig eller skadet.")};
     if (m.schemaVersion > SqlStore::SchemaVersion)
         return {Error::UnsupportedVersion,
                 QStringLiteral("Databasen er laget av en nyere versjon av Hvelv (skjema %1).").arg(m.schemaVersion)};
+    if (shared)
+        return {};
     if (m.kind != QLatin1String(KindPersonal))
-        return {Error::UnsupportedVersion, QStringLiteral("Databasetypen «%1» støttes ikke ennå.").arg(m.kind)};
+        return {Error::UnsupportedVersion, QStringLiteral("Databasetypen «%1» støttes ikke.").arg(m.kind)};
+    if (!ok || m.salt.size() != crypto::SaltSize || v.value(QStringLiteral("KdfAlgorithm")) != QLatin1String("argon2id"))
+        return {Error::BadFormat, QStringLiteral("Hvelv-oppsettet i databasen er ufullstendig eller skadet.")};
     if (m.params.memoryKiB < 8 || m.params.memoryKiB > MaxMemoryKiB || m.params.passes < 1
         || m.params.passes > MaxPasses || m.params.lanes < 1 || m.params.lanes > MaxLanes)
         return {Error::BadFormat, QStringLiteral("Ugyldige nøkkelparametre i databasen.")};
@@ -410,6 +419,16 @@ SqlStore::~SqlStore()
 SqlStore::OpenResult SqlStore::create(const SqlLocation &location, const QByteArray &masterPassword,
                                       const crypto::KdfParams &params)
 {
+    return createDatabase(location, KindPersonal, {QStringLiteral(":/sql/v1.sql")},
+                          [&](QSqlDatabase &db, SqlStore &store) {
+                              return writeKeyMeta(db, store.m_databaseId, store.m_key, masterPassword, params);
+                          });
+}
+
+SqlStore::OpenResult SqlStore::createDatabase(const SqlLocation &location, const char *kind,
+                                              const QStringList &scripts,
+                                              const std::function<Result(QSqlDatabase &, SqlStore &)> &initKeys)
+{
     OpenResult out;
     if (!SqlLocation::isValidDatabaseName(location.database)) {
         out.result = {Error::BadFormat, QStringLiteral("Ugyldig databasenavn. Bruk bokstaver, tall, _ og -.")};
@@ -420,7 +439,15 @@ SqlStore::OpenResult SqlStore::create(const SqlLocation &location, const QByteAr
                                                 "Installer «ODBC Driver 18 for SQL Server» fra Microsoft.")};
         return out;
     }
-    const QStringList batches = scriptBatches(QStringLiteral(":/sql/v1.sql"));
+    QStringList batches;
+    for (const QString &script : scripts) {
+        const QStringList b = scriptBatches(script);
+        if (b.isEmpty()) {
+            batches.clear();
+            break;
+        }
+        batches += b;
+    }
     if (batches.isEmpty()) {
         out.result = {Error::Io, QStringLiteral("Fant ikke databaseskjemaet i programmet.")};
         return out;
@@ -478,7 +505,7 @@ SqlStore::OpenResult SqlStore::create(const SqlLocation &location, const QByteAr
                 db.transaction();
                 const QList<std::pair<QString, QString>> values{
                     {QStringLiteral("SchemaVersion"), QString::number(SchemaVersion)},
-                    {QStringLiteral("Kind"), QLatin1String(KindPersonal)},
+                    {QStringLiteral("Kind"), QLatin1String(kind)},
                     {QStringLiteral("DatabaseId"), QString::fromLatin1(store->m_databaseId)},
                     {QStringLiteral("KeyGeneration"), QString::number(store->m_keyGeneration)},
                 };
@@ -486,7 +513,7 @@ SqlStore::OpenResult SqlStore::create(const SqlLocation &location, const QByteAr
                     if (result.ok())
                         result = setMeta(db, name, value);
                 if (result.ok())
-                    result = writeKeyMeta(db, store->m_databaseId, store->m_key, masterPassword, params);
+                    result = initKeys(db, *store);
                 if (result.ok() && !db.commit())
                     result = sqlFailure(db.lastError());
                 if (!result.ok())
@@ -525,6 +552,11 @@ SqlStore::OpenResult SqlStore::open(const SqlLocation &location, const QByteArra
         out.result = r;
         return out;
     }
+    if (meta.kind == QLatin1String(KindShared)) {
+        out.result = {Error::UnsupportedVersion,
+                      QStringLiteral("Dette er en felles database. Legg den til under «Databaser…» som felles database.")};
+        return out;
+    }
     const auto key = unwrapKey(meta, masterPassword);
     if (!key) {
         out.result = {Error::WrongPassword, QStringLiteral("Feil hovedpassord.")};
@@ -536,24 +568,34 @@ SqlStore::OpenResult SqlStore::open(const SqlLocation &location, const QByteArra
     store->m_databaseId = meta.databaseId;
     store->m_key = *key;
     store->m_keyGeneration = meta.keyGeneration;
-    const QByteArray &k = store->m_key;
-    const QByteArray &dbId = meta.databaseId;
-    VaultData &data = store->m_data;
+    if (Result r = store->loadContent(db, meta.settings, out.rejected); !r.ok()) {
+        out.result = r;
+        return out;
+    }
+    out.store = std::move(store);
+    return out;
+}
 
-    if (!meta.settings.isEmpty()) {
-        const auto plain = unpackOpen(k, settingsAd(dbId, meta.keyGeneration), meta.settings);
+VaultStore::Result SqlStore::loadContent(const QSqlDatabase &db, const QByteArray &settingsPayload,
+                                         QStringList &rejected)
+{
+    const QByteArray &k = m_key;
+    const QByteArray &dbId = m_databaseId;
+    VaultData &data = m_data;
+
+    if (!settingsPayload.isEmpty()) {
+        const auto plain = unpackOpen(k, settingsAd(dbId, m_keyGeneration), settingsPayload);
         if (plain)
             data.settings = QJsonDocument::fromJson(*plain).object();
         else
-            out.rejected << QStringLiteral("Innstillinger");
+            rejected << QStringLiteral("Innstillinger");
     }
 
     // Kontakter
     {
         QSqlQuery q(db);
         if (Result r = run(q, QStringLiteral("EXEC hv.ListContacts")); !r.ok()) {
-            out.result = r;
-            return out;
+            return r;
         }
         while (q.next()) {
             Contact c;
@@ -565,14 +607,14 @@ SqlStore::OpenResult SqlStore::open(const SqlLocation &location, const QByteArra
             c.phone = q.value(5).toString();
             const int gen = q.value(6).toInt();
             const QByteArray payload = q.value(7).toByteArray();
-            const auto plain = gen == meta.keyGeneration ? unpackOpen(k, contactAd(dbId, gen, c), payload) : std::nullopt;
+            const auto plain = gen == m_keyGeneration ? unpackOpen(k, contactAd(dbId, gen, c), payload) : std::nullopt;
             if (!plain) {
-                out.rejected << QStringLiteral("Kontakt: %1").arg(c.name.isEmpty() ? c.email : c.name);
+                rejected << QStringLiteral("Kontakt: %1").arg(c.name.isEmpty() ? c.email : c.name);
                 continue;
             }
             c.notes = QJsonDocument::fromJson(*plain).object().value(QLatin1String("notes")).toString();
             data.contacts << c;
-            store->m_contactRowVer.insert(c.id, q.value(8).toByteArray());
+            m_contactRowVer.insert(c.id, q.value(8).toByteArray());
         }
     }
 
@@ -581,8 +623,7 @@ SqlStore::OpenResult SqlStore::open(const SqlLocation &location, const QByteArra
     {
         QSqlQuery q(db);
         if (Result r = run(q, QStringLiteral("EXEC hv.ListEntryContacts")); !r.ok()) {
-            out.result = r;
-            return out;
+            return r;
         }
         while (q.next())
             links[q.value(0).toString()] << q.value(1).toString();
@@ -592,14 +633,13 @@ SqlStore::OpenResult SqlStore::open(const SqlLocation &location, const QByteArra
     {
         QSqlQuery q(db);
         if (Result r = run(q, QStringLiteral("EXEC hv.ListAttachments")); !r.ok()) {
-            out.result = r;
-            return out;
+            return r;
         }
         while (q.next()) {
             const QString id = q.value(0).toString();
             const QString entryId = q.value(1).toString();
             const int gen = q.value(2).toInt();
-            const auto plain = gen == meta.keyGeneration
+            const auto plain = gen == m_keyGeneration
                 ? unpackOpen(k, attachmentAd(dbId, gen, id, entryId), q.value(3).toByteArray())
                 : std::nullopt;
             Attachment a = plain ? Attachment::fromJson(QJsonDocument::fromJson(*plain).object()) : Attachment{};
@@ -615,8 +655,7 @@ SqlStore::OpenResult SqlStore::open(const SqlLocation &location, const QByteArra
     {
         QSqlQuery q(db);
         if (Result r = run(q, QStringLiteral("EXEC hv.ListEntries")); !r.ok()) {
-            out.result = r;
-            return out;
+            return r;
         }
         while (q.next()) {
             QJsonObject cols{{"id", q.value(0).toString()},
@@ -631,11 +670,11 @@ SqlStore::OpenResult SqlStore::open(const SqlLocation &location, const QByteArra
                              {"reminderChannel", q.value(9).toString()}};
             const int gen = q.value(10).toInt();
             const Entry columnsOnly = Entry::fromJson(cols);
-            const auto plain = gen == meta.keyGeneration
+            const auto plain = gen == m_keyGeneration
                 ? unpackOpen(k, entryAd(dbId, gen, columnsOnly), q.value(11).toByteArray())
                 : std::nullopt;
             if (!plain || badAttachments.contains(columnsOnly.id)) {
-                out.rejected << columnsOnly.title;
+                rejected << columnsOnly.title;
                 continue;
             }
             QJsonObject o = QJsonDocument::fromJson(*plain).object();
@@ -647,14 +686,12 @@ SqlStore::OpenResult SqlStore::open(const SqlLocation &location, const QByteArra
             e.contactIds = links.value(e.id);
             e.attachments = attachments.value(e.id);
             data.entries << e;
-            store->m_entryRowVer.insert(e.id, q.value(14).toByteArray());
+            m_entryRowVer.insert(e.id, q.value(14).toByteArray());
         }
     }
 
-    out.store = std::move(store);
-    return out;
+    return {};
 }
-
 VaultStore::Result SqlStore::apply(const ChangeSet &changes)
 {
     if (changes.isEmpty())
@@ -784,6 +821,8 @@ VaultStore::Result SqlStore::apply(const ChangeSet &changes)
 
 VaultStore::Result SqlStore::changePassword(const QByteArray &current, const QByteArray &next)
 {
+    if (isShared())
+        return {Error::UnsupportedVersion, QStringLiteral("En felles database har ikke eget passord.")};
     Connection conn(m_location.odbcConnectionString());
     if (!conn.isOpen())
         return connectFailure(conn, m_location);
@@ -808,6 +847,285 @@ VaultStore::Result SqlStore::changePassword(const QByteArray &current, const QBy
         return r;
     }
     return {};
+}
+
+// ---- Felles database --------------------------------------------------------------------------
+
+namespace {
+
+// Databasenøkkelen forseglet til et medlem er bundet til database, generasjon, medlem og nøkkel.
+QByteArray memberKeyAd(const QByteArray &dbId, int gen, const QString &memberId, const QByteArray &publicKey)
+{
+    return adPrefix("hvelv-member-key-v1", dbId, gen) + memberId.toUtf8() + '\n' + publicKey;
+}
+
+// MAC med databasenøkkelen: bekrefter at et godkjent medlem har godtatt akkurat denne nøkkelen.
+QByteArray memberAttestation(const QByteArray &dbKey, const QByteArray &dbId, const QString &memberId,
+                             const QString &login, const QByteArray &publicKey)
+{
+    return crypto::keyedHash(dbKey, QByteArray("hvelv-member-v1\n") + dbId + '\n' + memberId.toUtf8() + '\n'
+                                        + login.toUtf8() + '\n' + publicKey);
+}
+
+struct MemberRow
+{
+    Member member;
+    QByteArray wrappedKey;
+    int keyGeneration = 0;
+    QByteArray attestation;
+};
+
+Result readMembers(const QSqlDatabase &db, QList<MemberRow> &rows)
+{
+    QSqlQuery q(db);
+    if (Result r = run(q, QStringLiteral("EXEC hv.ListMembers")); !r.ok())
+        return r;
+    while (q.next()) {
+        MemberRow row;
+        row.member.id = q.value(0).toString();
+        row.member.login = q.value(1).toString();
+        row.member.displayName = q.value(2).toString();
+        row.member.publicKey = q.value(3).toByteArray();
+        row.wrappedKey = q.value(4).toByteArray();
+        row.keyGeneration = q.value(5).toInt();
+        row.attestation = q.value(6).toByteArray();
+        row.member.registeredAt = utc(q.value(7));
+        row.member.approvedBy = q.value(8).toString();
+        row.member.approved = !row.wrappedKey.isEmpty();
+        row.member.active = q.value(10).toBool();
+        rows << row;
+    }
+    return {};
+}
+
+Result logEvent(const QSqlDatabase &db, const QString &memberId, const QString &action, const QString &entryId = {})
+{
+    QSqlQuery q(db);
+    return run(q, QStringLiteral("EXEC hv.LogEvent @MemberId = ?, @Action = ?, @EntryId = ?"),
+               {memberId, action, entryId.isEmpty() ? QVariant(QMetaType::fromType<QString>()) : QVariant(entryId)});
+}
+
+SharedIdentity newIdentity()
+{
+    const crypto::KeyPair kp = crypto::generateKeyPair();
+    return {QUuid::createUuid().toString(QUuid::WithoutBraces), kp.secretKey, kp.publicKey};
+}
+
+QString displayNameOr(const QString &name)
+{
+    const QString n = name.trimmed();
+    return n.isEmpty() ? qEnvironmentVariable("USERNAME", QStringLiteral("Ukjent")) : n.left(200);
+}
+
+} // namespace
+
+bool SharedIdentity::isValid() const
+{
+    return !memberId.isEmpty() && secretKey.size() == crypto::KeySize && publicKey.size() == crypto::PublicKeySize
+           && crypto::equalConstantTime(crypto::publicKeyOf(secretKey), publicKey);
+}
+
+QString Member::fingerprint() const
+{
+    return publicKey.size() == crypto::PublicKeySize ? crypto::fingerprint(publicKey) : QString();
+}
+
+SqlStore::OpenResult SqlStore::createShared(const SqlLocation &location, const QString &displayName,
+                                            SharedIdentity &identity)
+{
+    const SharedIdentity id = newIdentity();
+    const QString name = displayNameOr(displayName);
+    OpenResult out = createDatabase(
+        location, KindShared, {QStringLiteral(":/sql/v1.sql"), QStringLiteral(":/sql/shared.sql")},
+        [&](QSqlDatabase &db, SqlStore &store) -> Result {
+            // Første medlem: registreres og godkjennes av seg selv i samme transaksjon.
+            QSqlQuery reg(db);
+            if (Result r = run(reg, QStringLiteral("EXEC hv.RegisterMember @MemberId = ?, @DisplayName = ?, @PublicKey = ?"),
+                               {id.memberId, name, id.publicKey});
+                !r.ok())
+                return r;
+            QSqlQuery login(db);
+            if (Result r = run(login, QStringLiteral("SELECT SUSER_SNAME()")); !r.ok() || !login.next())
+                return r.ok() ? Result{Error::Io, QStringLiteral("Fant ikke påloggingen.")} : r;
+            const QString me = login.value(0).toString();
+            login.finish();
+            const QByteArray wrapped = crypto::sealTo(
+                id.publicKey, memberKeyAd(store.m_databaseId, store.m_keyGeneration, id.memberId, id.publicKey), store.m_key);
+            QSqlQuery upd(db);
+            return run(upd,
+                       QStringLiteral("UPDATE hv.Members SET WrappedKey = ?, KeyGeneration = ?, Attestation = ?, "
+                                      "ApprovedBy = SUSER_SNAME(), ApprovedAt = SYSUTCDATETIME() WHERE MemberId = ?"),
+                       {wrapped, store.m_keyGeneration,
+                        memberAttestation(store.m_key, store.m_databaseId, id.memberId, me, id.publicKey), id.memberId});
+        });
+    if (!out.result.ok())
+        return out;
+    out.store->m_memberId = id.memberId;
+    if (Result r = out.store->refreshMembers(); !r.ok()) {
+        out.result = r;
+        out.store.reset();
+        return out;
+    }
+    identity = id;
+    return out;
+}
+
+VaultStore::Result SqlStore::registerMember(const SqlLocation &location, const QString &displayName,
+                                            SharedIdentity &identity)
+{
+    if (location.odbcConnectionString().isEmpty())
+        return {Error::Io, QStringLiteral("Fant ingen ODBC-driver for SQL Server. "
+                                          "Installer «ODBC Driver 18 for SQL Server» fra Microsoft.")};
+    Connection conn(location.odbcConnectionString());
+    if (!conn.isOpen())
+        return connectFailure(conn, location);
+    Meta meta;
+    if (Result r = readMeta(conn.db(), meta); !r.ok())
+        return r;
+    if (meta.kind != QLatin1String(KindShared))
+        return {Error::UnsupportedVersion, QStringLiteral("Databasen er ikke en felles database.")};
+    const SharedIdentity id = newIdentity();
+    QSqlQuery q(conn.db());
+    if (Result r = run(q, QStringLiteral("EXEC hv.RegisterMember @MemberId = ?, @DisplayName = ?, @PublicKey = ?"),
+                       {id.memberId, displayNameOr(displayName), id.publicKey});
+        !r.ok())
+        return r;
+    identity = id;
+    return {};
+}
+
+SqlStore::OpenResult SqlStore::openShared(const SqlLocation &location, const SharedIdentity &identity)
+{
+    OpenResult out;
+    if (!identity.isValid()) {
+        out.result = {Error::BadFormat, QStringLiteral("Nøkkelen til den felles databasen er ugyldig.")};
+        return out;
+    }
+    if (location.odbcConnectionString().isEmpty()) {
+        out.result = {Error::Io, QStringLiteral("Fant ingen ODBC-driver for SQL Server. "
+                                                "Installer «ODBC Driver 18 for SQL Server» fra Microsoft.")};
+        return out;
+    }
+    Connection conn(location.odbcConnectionString());
+    if (!conn.isOpen()) {
+        out.result = connectFailure(conn, location);
+        return out;
+    }
+    const QSqlDatabase db = conn.db();
+    Meta meta;
+    if (Result r = readMeta(db, meta); !r.ok()) {
+        out.result = r;
+        return out;
+    }
+    if (meta.kind != QLatin1String(KindShared)) {
+        out.result = {Error::UnsupportedVersion, QStringLiteral("Databasen er ikke en felles database.")};
+        return out;
+    }
+
+    QList<MemberRow> rows;
+    if (Result r = readMembers(db, rows); !r.ok()) {
+        out.result = r;
+        return out;
+    }
+    const MemberRow *me = nullptr;
+    for (const auto &row : std::as_const(rows))
+        if (row.member.id == identity.memberId)
+            me = &row;
+    if (!me || !me->member.active) {
+        out.result = {Error::WrongPassword, QStringLiteral("Du er ikke (lenger) medlem av denne databasen.")};
+        return out;
+    }
+    if (!crypto::equalConstantTime(me->member.publicKey, identity.publicKey)) {
+        out.result = {Error::Corrupt, QStringLiteral("Nøkkelen din er endret i databasen. Kontakt et annet medlem.")};
+        return out;
+    }
+    if (!me->member.approved) {
+        out.result = {Error::NotApproved,
+                      QStringLiteral("Venter på godkjenning. Be et medlem godkjenne deg, og sammenlign fingeravtrykket %1.")
+                          .arg(crypto::fingerprint(identity.publicKey))};
+        return out;
+    }
+    if (me->keyGeneration != meta.keyGeneration) {
+        out.result = {Error::NotApproved, QStringLiteral("Databasenøkkelen er byttet. Be et medlem godkjenne deg på nytt.")};
+        return out;
+    }
+    auto key = crypto::openSealed(identity.secretKey,
+                                  memberKeyAd(meta.databaseId, meta.keyGeneration, identity.memberId, identity.publicKey),
+                                  me->wrappedKey);
+    if (!key || key->size() != crypto::KeySize) {
+        out.result = {Error::Corrupt, QStringLiteral("Kunne ikke låse opp databasenøkkelen. Den kan være endret utenom Hvelv.")};
+        return out;
+    }
+
+    auto store = std::shared_ptr<SqlStore>(new SqlStore);
+    store->m_location = location;
+    store->m_databaseId = meta.databaseId;
+    store->m_key = *key;
+    crypto::wipe(*key);
+    store->m_keyGeneration = meta.keyGeneration;
+    store->m_memberId = identity.memberId;
+    for (const auto &row : std::as_const(rows))
+        store->m_members << row.member;
+    if (Result r = store->loadContent(db, meta.settings, out.rejected); !r.ok()) {
+        out.result = r;
+        return out;
+    }
+    logEvent(db, identity.memberId, QStringLiteral("åpnet")); // feil her stopper ikke åpningen
+    out.store = std::move(store);
+    return out;
+}
+
+VaultStore::Result SqlStore::refreshMembers()
+{
+    if (!isShared())
+        return {};
+    Connection conn(m_location.odbcConnectionString());
+    if (!conn.isOpen())
+        return connectFailure(conn, m_location);
+    QList<MemberRow> rows;
+    if (Result r = readMembers(conn.db(), rows); !r.ok())
+        return r;
+    m_members.clear();
+    for (const auto &row : std::as_const(rows))
+        m_members << row.member;
+    return {};
+}
+
+VaultStore::Result SqlStore::approveMember(const QString &memberId, const QByteArray &publicKey)
+{
+    if (!isShared())
+        return {Error::UnsupportedVersion, QStringLiteral("Databasen er ikke en felles database.")};
+    Connection conn(m_location.odbcConnectionString());
+    if (!conn.isOpen())
+        return connectFailure(conn, m_location);
+    const QSqlDatabase db = conn.db();
+    QList<MemberRow> rows;
+    if (Result r = readMembers(db, rows); !r.ok())
+        return r;
+    const MemberRow *target = nullptr;
+    for (const auto &row : std::as_const(rows))
+        if (row.member.id == memberId)
+            target = &row;
+    if (!target || !target->member.active)
+        return {Error::Conflict, QStringLiteral("Medlemmet finnes ikke lenger.")};
+    if (target->member.approved)
+        return {Error::Conflict, QStringLiteral("Medlemmet er allerede godkjent.")};
+    if (publicKey.size() != crypto::PublicKeySize || !crypto::equalConstantTime(target->member.publicKey, publicKey))
+        return {Error::Conflict, QStringLiteral("Nøkkelen til medlemmet er endret siden du så fingeravtrykket. "
+                                                "Sammenlign på nytt før du godkjenner.")};
+
+    const QByteArray wrapped =
+        crypto::sealTo(publicKey, memberKeyAd(m_databaseId, m_keyGeneration, memberId, publicKey), m_key);
+    QSqlQuery q(db);
+    if (Result r = run(q,
+                       QStringLiteral("EXEC hv.ApproveMember @MemberId = ?, @WrappedKey = ?, @KeyGeneration = ?, "
+                                      "@Attestation = ?, @ApproverMemberId = ?"),
+                       {memberId, wrapped, m_keyGeneration,
+                        memberAttestation(m_key, m_databaseId, memberId, target->member.login, publicKey), m_memberId});
+        !r.ok())
+        return r;
+    q.finish();
+    return refreshMembers();
 }
 
 } // namespace hvelv

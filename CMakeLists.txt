@@ -34,7 +34,7 @@ add_library(hvelv_core STATIC
 target_include_directories(hvelv_core PUBLIC src/core)
 target_link_libraries(hvelv_core PUBLIC Qt6::Core Qt6::Sql PRIVATE monocypher)
 # Databaseskjemaet bygges inn i programmet (lest som :/sql/v1.sql).
-qt_add_resources(hvelv_core "hvelv_sql" PREFIX "/" FILES sql/v1.sql)
+qt_add_resources(hvelv_core "hvelv_sql" PREFIX "/" FILES sql/v1.sql sql/shared.sql)
 
 # --- ZXing-cpp (vendret, se third_party/zxing-cpp/VERSION.txt): bare QR-leser ---
 set(ZXING_READERS ON)
@@ -94,6 +94,7 @@ if(HVELV_BUILD_APP)
             qml/QuickSearchWindow.qml
             qml/SqlDatabaseDialog.qml
             qml/DatabasesDialog.qml
+            qml/MembersDialog.qml
             qml/SourceComboBox.qml
     )
     target_include_directories(hvelv_ui PUBLIC src/app)

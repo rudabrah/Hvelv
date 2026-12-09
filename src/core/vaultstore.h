@@ -34,7 +34,8 @@ class VaultStore
 {
 public:
     enum class Kind { File, SqlServer };
-    enum class Error { None, WrongPassword, Io, BadFormat, UnsupportedVersion, Corrupt, Conflict };
+    // NotApproved: medlem av en felles database som ennå ikke er godkjent.
+    enum class Error { None, WrongPassword, Io, BadFormat, UnsupportedVersion, Corrupt, Conflict, NotApproved };
 
     struct Result
     {

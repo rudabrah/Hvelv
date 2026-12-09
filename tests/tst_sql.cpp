@@ -1,6 +1,7 @@
 // Tester SqlStore mot en ekte SQL Server. Kjører bare når HVELV_SQL_SERVER er satt
 // (f.eks. "localhost"); ellers hoppes de over. Hver test lager sin egen database
 // HvelvTest_<tilfeldig> og sletter den etterpå. Andre databaser røres ikke.
+#include "crypto.h"
 #include "sqlstore.h"
 
 #include <QSqlDatabase>
@@ -372,6 +373,124 @@ private slots:
         SqlLocation badServer = m_loc;
         badServer.server = QStringLiteral("finnes-ikke.invalid");
         QCOMPARE(SqlStore::open(badServer, "pw").result.error, VaultStore::Error::Io);
+    }
+
+    // ---- Felles database ----------------------------------------------------------------------
+
+    // To medlemmer (to nøkkelpar, samme Windows-pålogging): registrering, godkjenning og deling.
+    void sharedMembersShareEntries()
+    {
+        SharedIdentity anne;
+        auto created = SqlStore::createShared(m_loc, QStringLiteral("Anne"), anne);
+        QVERIFY2(created.result.ok(), qPrintable(created.result.message));
+        QVERIFY(anne.isValid());
+        QVERIFY(created.store->isShared());
+        QCOMPARE(created.store->members().size(), 1);
+        QVERIFY(created.store->members().first().approved);
+        const Entry shared = sampleEntry(QStringLiteral("Felles"));
+        QVERIFY(created.store->apply({.upsertEntries = {shared}}).ok());
+
+        // Bjørn registrerer seg og venter.
+        SharedIdentity bjorn;
+        QVERIFY(SqlStore::registerMember(m_loc, QStringLiteral("Bjørn"), bjorn).ok());
+        QVERIFY(bjorn.isValid());
+        QVERIFY(bjorn.memberId != anne.memberId);
+        const auto pending = SqlStore::openShared(m_loc, bjorn);
+        QCOMPARE(pending.result.error, VaultStore::Error::NotApproved);
+        QVERIFY(pending.result.message.contains(crypto::fingerprint(bjorn.publicKey)));
+
+        // Anne ser Bjørn og godkjenner etter å ha sammenlignet fingeravtrykket.
+        auto anneStore = SqlStore::openShared(m_loc, anne);
+        QVERIFY2(anneStore.result.ok(), qPrintable(anneStore.result.message));
+        QCOMPARE(anneStore.store->members().size(), 2);
+        const Member waiting = anneStore.store->members().at(1);
+        QVERIFY(!waiting.approved);
+        QCOMPARE(waiting.displayName, QStringLiteral("Bjørn"));
+        QCOMPARE(waiting.fingerprint(), crypto::fingerprint(bjorn.publicKey));
+        QVERIFY(anneStore.store->approveMember(waiting.id, waiting.publicKey).ok());
+        QVERIFY(anneStore.store->members().at(1).approved);
+        // Allerede godkjent
+        QCOMPARE(anneStore.store->approveMember(waiting.id, waiting.publicKey).error, VaultStore::Error::Conflict);
+
+        // Bjørn åpner og ser Annes oppføring, og lagrer en egen.
+        auto bjornStore = SqlStore::openShared(m_loc, bjorn);
+        QVERIFY2(bjornStore.result.ok(), qPrintable(bjornStore.result.message));
+        QCOMPARE(int(bjornStore.store->data().entries.size()), 1);
+        QCOMPARE(bjornStore.store->data().entries.first().password, shared.password);
+        QVERIFY(bjornStore.store->apply({.upsertEntries = {sampleEntry(QStringLiteral("Fra Bjørn"))}}).ok());
+        QCOMPARE(int(SqlStore::openShared(m_loc, anne).store->data().entries.size()), 2);
+
+        // Felles database kan ikke åpnes med passord, og har ikke eget passord.
+        QCOMPARE(SqlStore::open(m_loc, "pw").result.error, VaultStore::Error::UnsupportedVersion);
+        QVERIFY(!bjornStore.store->changePassword("a", "b").ok());
+
+        // Ingen hemmeligheter eller private nøkler i klartekst.
+        RawSql sql(m_loc);
+        QVERIFY(sql.ok());
+        for (const QString table : {QStringLiteral("hv.Entries"), QStringLiteral("hv.Members"), QStringLiteral("hv.AuditLog")}) {
+            const QByteArrayList values = sql.allValues(table);
+            QVERIFY(!anyContains(values, shared.password.toUtf8()));
+            QVERIFY(!anyContains(values, anne.secretKey));
+            QVERIFY(!anyContains(values, bjorn.secretKey));
+        }
+        // Åpninger og godkjenningen er logget.
+        const QByteArrayList log = sql.allValues(QStringLiteral("hv.AuditLog"));
+        QVERIFY(anyContains(log, "godkjent"));
+        QVERIFY(anyContains(log, QStringLiteral("åpnet").toUtf8()));
+    }
+
+    void sharedApprovalRejectsSwappedKey()
+    {
+        SharedIdentity anne;
+        auto created = SqlStore::createShared(m_loc, QStringLiteral("Anne"), anne);
+        QVERIFY2(created.result.ok(), qPrintable(created.result.message));
+        SharedIdentity bjorn;
+        QVERIFY(SqlStore::registerMember(m_loc, QStringLiteral("Bjørn"), bjorn).ok());
+
+        // Anne har sett Bjørns fingeravtrykk, men noen bytter nøkkelen i databasen før godkjenning.
+        QVERIFY(created.store->refreshMembers().ok());
+        const Member seen = created.store->members().at(1);
+        const crypto::KeyPair mallory = crypto::generateKeyPair();
+        RawSql sql(m_loc);
+        QVERIFY(sql.exec(QStringLiteral("UPDATE hv.Members SET PublicKey = 0x%1 WHERE MemberId = '%2'")
+                             .arg(QString::fromLatin1(mallory.publicKey.toHex()), bjorn.memberId)));
+        QCOMPARE(created.store->approveMember(seen.id, seen.publicKey).error, VaultStore::Error::Conflict);
+        // Bjørn oppdager også at nøkkelen hans er endret.
+        QCOMPARE(SqlStore::openShared(m_loc, bjorn).result.error, VaultStore::Error::Corrupt);
+    }
+
+    void sharedTamperingAndMembership()
+    {
+        SharedIdentity anne;
+        auto created = SqlStore::createShared(m_loc, QStringLiteral("Anne"), anne);
+        QVERIFY2(created.result.ok(), qPrintable(created.result.message));
+        QVERIFY(created.store->apply({.upsertEntries = {sampleEntry(QStringLiteral("A"))}}).ok());
+
+        // Ukjent nøkkelpar er ikke medlem.
+        SharedIdentity stranger{QUuid::createUuid().toString(QUuid::WithoutBraces), {}, {}};
+        const crypto::KeyPair kp = crypto::generateKeyPair();
+        stranger.secretKey = kp.secretKey;
+        stranger.publicKey = kp.publicKey;
+        QCOMPARE(SqlStore::openShared(m_loc, stranger).result.error, VaultStore::Error::WrongPassword);
+
+        // Et medlem som ikke er godkjent, kan ikke godkjenne andre (sjekkes i databasen).
+        SharedIdentity bjorn, carl;
+        QVERIFY(SqlStore::registerMember(m_loc, QStringLiteral("Bjørn"), bjorn).ok());
+        QVERIFY(SqlStore::registerMember(m_loc, QStringLiteral("Carl"), carl).ok());
+        RawSql sql(m_loc);
+        QVERIFY(!sql.exec(QStringLiteral("EXEC hv.ApproveMember @MemberId = '%1', @WrappedKey = 0x00, "
+                                         "@KeyGeneration = 1, @Attestation = 0x00, @ApproverMemberId = '%2'")
+                              .arg(carl.memberId, bjorn.memberId)));
+
+        // Endret innpakket nøkkel avvises.
+        QVERIFY(sql.exec(QStringLiteral("UPDATE hv.Members SET WrappedKey = WrappedKey + 0x00 WHERE MemberId = '%1'")
+                             .arg(anne.memberId)));
+        QCOMPARE(SqlStore::openShared(m_loc, anne).result.error, VaultStore::Error::Corrupt);
+        // En personlig database kan ikke åpnes som felles.
+        cleanup();
+        auto personal = createStore();
+        QVERIFY(personal.result.ok());
+        QCOMPARE(SqlStore::openShared(m_loc, anne).result.error, VaultStore::Error::UnsupportedVersion);
     }
 };
 
