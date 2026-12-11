@@ -99,6 +99,43 @@ public:
     Result apply(const ChangeSet &changes) override;
     Result changePassword(const QByteArray &current, const QByteArray &next) override;
 
+    // ---- Synk ----
+    // Det som er hentet fra databasen. fetchChanges kan kjøres i en arbeidstråd (leser bare
+    // nøkkel og adresse); adopt kjøres i tråden som eier objektet.
+    struct Snapshot
+    {
+        Result result;
+        bool changed = false;        // innholdet er hentet på nytt (token endret)
+        QByteArray token;
+        VaultData data;
+        QHash<QString, QByteArray> entryRowVer;
+        QHash<QString, QByteArray> contactRowVer;
+        QStringList rejected;
+        std::optional<QList<Member>> members; // felles database
+    };
+    QByteArray changeToken() const { return m_token; }
+    quint64 applyCount() const { return m_applyCount; }
+    // knownToken: changeToken() lest i eiertråden. Tom token = databasen mangler hv.ChangeToken,
+    // da hentes alt hver gang.
+    Snapshot fetchChanges(const QByteArray &knownToken) const;
+    // Tar i bruk det hentede, med mindre noe er lagret herfra siden (applyCount() != basedOn).
+    struct Adopted
+    {
+        bool data = false;
+        bool members = false;
+    };
+    Adopted adopt(Snapshot &&snapshot, quint64 basedOn);
+
+    // Hvem som sist endret en oppføring (for konfliktdialogen).
+    struct EntryChange
+    {
+        bool found = false;
+        bool deleted = false;
+        QString updatedBy;
+        QDateTime updatedAt;
+    };
+    EntryChange entryChange(const QString &entryId) const;
+
     // Felles database
     bool isShared() const { return !m_memberId.isEmpty(); }
     QString memberId() const { return m_memberId; }
@@ -115,7 +152,9 @@ private:
     static OpenResult createDatabase(const SqlLocation &location, const char *kind, const QStringList &scripts,
                                      const std::function<Result(QSqlDatabase &, SqlStore &)> &initKeys);
     // Leser innstillinger, kontakter, koblinger, vedlegg og oppføringer med m_key.
-    Result loadContent(const QSqlDatabase &db, const QByteArray &settingsPayload, QStringList &rejected);
+    Result loadContent(const QSqlDatabase &db, const QByteArray &settingsPayload, VaultData &data,
+                       QHash<QString, QByteArray> &entryRowVer, QHash<QString, QByteArray> &contactRowVer,
+                       QStringList &rejected) const;
 
     SqlLocation m_location;
     QByteArray m_databaseId;
@@ -126,6 +165,8 @@ private:
     QHash<QString, QByteArray> m_contactRowVer;
     QString m_memberId;     // tom for personlig database
     QList<Member> m_members;
+    QByteArray m_token;     // hv.ChangeToken da innholdet sist ble lest
+    quint64 m_applyCount = 0;
 };
 
 } // namespace hvelv

@@ -360,6 +360,31 @@ void dropDatabase(const SqlLocation &loc)
     q.exec(QStringLiteral("DROP DATABASE %1").arg(name));
 }
 
+// Legger inn sync.sql i databaser laget før 2d-2. Krever ALTER-rettighet (eieren); for andre
+// mislykkes det stille, og synk henter da alt hver gang.
+void ensureSyncProcedures(const QSqlDatabase &db)
+{
+    QSqlQuery q(db);
+    if (!q.exec(QStringLiteral("SELECT OBJECT_ID(N'hv.ChangeToken', N'P')")) || !q.next() || !q.value(0).isNull())
+        return;
+    q.finish();
+    for (const QString &batch : scriptBatches(QStringLiteral(":/sql/sync.sql"))) {
+        QSqlQuery b(db);
+        if (!b.exec(batch))
+            return;
+    }
+}
+
+// Tom hvis prosedyren mangler.
+QByteArray readChangeToken(const QSqlDatabase &db)
+{
+    QSqlQuery q(db);
+    if (!q.exec(QStringLiteral("EXEC hv.ChangeToken")) || !q.next())
+        return {};
+    // Prefiks så en database uten rader ikke gir tom token.
+    return QByteArray("t1|") + q.value(0).toByteArray().toHex() + '|' + q.value(1).toByteArray().toHex() + '|'
+           + q.value(2).toByteArray().toHex();
+}
 } // namespace
 
 // ---- SqlLocation ----------------------------------------------------------------------------
@@ -419,7 +444,7 @@ SqlStore::~SqlStore()
 SqlStore::OpenResult SqlStore::create(const SqlLocation &location, const QByteArray &masterPassword,
                                       const crypto::KdfParams &params)
 {
-    return createDatabase(location, KindPersonal, {QStringLiteral(":/sql/v1.sql")},
+    return createDatabase(location, KindPersonal, {QStringLiteral(":/sql/v1.sql"), QStringLiteral(":/sql/sync.sql")},
                           [&](QSqlDatabase &db, SqlStore &store) {
                               return writeKeyMeta(db, store.m_databaseId, store.m_key, masterPassword, params);
                           });
@@ -568,7 +593,11 @@ SqlStore::OpenResult SqlStore::open(const SqlLocation &location, const QByteArra
     store->m_databaseId = meta.databaseId;
     store->m_key = *key;
     store->m_keyGeneration = meta.keyGeneration;
-    if (Result r = store->loadContent(db, meta.settings, out.rejected); !r.ok()) {
+    ensureSyncProcedures(db);
+    store->m_token = readChangeToken(db);
+    if (Result r = store->loadContent(db, meta.settings, store->m_data, store->m_entryRowVer,
+                                      store->m_contactRowVer, out.rejected);
+        !r.ok()) {
         out.result = r;
         return out;
     }
@@ -576,12 +605,12 @@ SqlStore::OpenResult SqlStore::open(const SqlLocation &location, const QByteArra
     return out;
 }
 
-VaultStore::Result SqlStore::loadContent(const QSqlDatabase &db, const QByteArray &settingsPayload,
-                                         QStringList &rejected)
+VaultStore::Result SqlStore::loadContent(const QSqlDatabase &db, const QByteArray &settingsPayload, VaultData &data,
+                                         QHash<QString, QByteArray> &entryRowVer,
+                                         QHash<QString, QByteArray> &contactRowVer, QStringList &rejected) const
 {
     const QByteArray &k = m_key;
     const QByteArray &dbId = m_databaseId;
-    VaultData &data = m_data;
 
     if (!settingsPayload.isEmpty()) {
         const auto plain = unpackOpen(k, settingsAd(dbId, m_keyGeneration), settingsPayload);
@@ -614,7 +643,7 @@ VaultStore::Result SqlStore::loadContent(const QSqlDatabase &db, const QByteArra
             }
             c.notes = QJsonDocument::fromJson(*plain).object().value(QLatin1String("notes")).toString();
             data.contacts << c;
-            m_contactRowVer.insert(c.id, q.value(8).toByteArray());
+            contactRowVer.insert(c.id, q.value(8).toByteArray());
         }
     }
 
@@ -686,7 +715,7 @@ VaultStore::Result SqlStore::loadContent(const QSqlDatabase &db, const QByteArra
             e.contactIds = links.value(e.id);
             e.attachments = attachments.value(e.id);
             data.entries << e;
-            m_entryRowVer.insert(e.id, q.value(14).toByteArray());
+            entryRowVer.insert(e.id, q.value(14).toByteArray());
         }
     }
 
@@ -804,6 +833,7 @@ VaultStore::Result SqlStore::apply(const ChangeSet &changes)
         return fail(sqlFailure(db.lastError()));
 
     // Lagret: oppdater kopien i minnet og radversjonene.
+    ++m_applyCount;
     ChangeSet stored = changes;
     for (auto &e : stored.upsertEntries)
         e = normalized(e);
@@ -936,7 +966,8 @@ SqlStore::OpenResult SqlStore::createShared(const SqlLocation &location, const Q
     const SharedIdentity id = newIdentity();
     const QString name = displayNameOr(displayName);
     OpenResult out = createDatabase(
-        location, KindShared, {QStringLiteral(":/sql/v1.sql"), QStringLiteral(":/sql/shared.sql")},
+        location, KindShared,
+        {QStringLiteral(":/sql/v1.sql"), QStringLiteral(":/sql/sync.sql"), QStringLiteral(":/sql/shared.sql")},
         [&](QSqlDatabase &db, SqlStore &store) -> Result {
             // Første medlem: registreres og godkjennes av seg selv i samme transaksjon.
             QSqlQuery reg(db);
@@ -1066,7 +1097,11 @@ SqlStore::OpenResult SqlStore::openShared(const SqlLocation &location, const Sha
     store->m_memberId = identity.memberId;
     for (const auto &row : std::as_const(rows))
         store->m_members << row.member;
-    if (Result r = store->loadContent(db, meta.settings, out.rejected); !r.ok()) {
+    ensureSyncProcedures(db);
+    store->m_token = readChangeToken(db);
+    if (Result r = store->loadContent(db, meta.settings, store->m_data, store->m_entryRowVer,
+                                      store->m_contactRowVer, out.rejected);
+        !r.ok()) {
         out.result = r;
         return out;
     }
@@ -1126,6 +1161,114 @@ VaultStore::Result SqlStore::approveMember(const QString &memberId, const QByteA
         return r;
     q.finish();
     return refreshMembers();
+}
+
+// ---- Synk -------------------------------------------------------------------------------------
+
+SqlStore::Snapshot SqlStore::fetchChanges(const QByteArray &knownToken) const
+{
+    Snapshot s;
+    Connection conn(m_location.odbcConnectionString());
+    if (!conn.isOpen()) {
+        s.result = connectFailure(conn, m_location);
+        return s;
+    }
+    const QSqlDatabase db = conn.db();
+
+    if (isShared()) {
+        QList<MemberRow> rows;
+        if (Result r = readMembers(db, rows); !r.ok()) {
+            s.result = r;
+            return s;
+        }
+        QList<Member> members;
+        for (const auto &row : std::as_const(rows)) {
+            members << row.member;
+            // Fjernet, eller nøkkelen er byttet (avgang, steg 2e): ikke hent mer.
+            if (row.member.id == m_memberId && (!row.member.active || row.keyGeneration != m_keyGeneration)) {
+                s.result = {Error::NotApproved, QStringLiteral("Tilgangen din til databasen er endret. Lås opp på nytt.")};
+                return s;
+            }
+        }
+        s.members = members;
+    }
+
+    s.token = readChangeToken(db);
+    if (!s.token.isEmpty() && s.token == knownToken)
+        return s; // ingenting nytt
+
+    Meta meta;
+    if (Result r = readMeta(db, meta); !r.ok()) {
+        s.result = r;
+        return s;
+    }
+    if (meta.keyGeneration != m_keyGeneration || meta.databaseId != m_databaseId) {
+        s.result = {Error::NotApproved, QStringLiteral("Databasenøkkelen er byttet. Lås opp på nytt.")};
+        return s;
+    }
+    if (Result r = loadContent(db, meta.settings, s.data, s.entryRowVer, s.contactRowVer, s.rejected); !r.ok()) {
+        s.result = r;
+        return s;
+    }
+    s.changed = true;
+    return s;
+}
+
+namespace {
+
+bool sameMembers(const QList<Member> &a, const QList<Member> &b)
+{
+    if (a.size() != b.size())
+        return false;
+    for (qsizetype i = 0; i < a.size(); ++i)
+        if (a[i].id != b[i].id || a[i].approved != b[i].approved || a[i].active != b[i].active
+            || a[i].publicKey != b[i].publicKey || a[i].displayName != b[i].displayName)
+            return false;
+    return true;
+}
+
+bool sameData(const VaultData &a, const VaultData &b)
+{
+    return a.toJson() == b.toJson();
+}
+
+} // namespace
+
+SqlStore::Adopted SqlStore::adopt(Snapshot &&s, quint64 basedOn)
+{
+    Adopted out;
+    if (!s.result.ok())
+        return out;
+    if (s.members && !sameMembers(*s.members, m_members)) {
+        m_members = *s.members;
+        out.members = true;
+    }
+    // Lagret herfra mens vi hentet: det hentede kan være eldre enn det vi har. Neste runde
+    // henter på nytt, siden token ikke oppdateres.
+    if (!s.changed || basedOn != m_applyCount)
+        return out;
+    out.data = !sameData(s.data, m_data);
+    m_data = std::move(s.data);
+    m_entryRowVer = std::move(s.entryRowVer);
+    m_contactRowVer = std::move(s.contactRowVer);
+    m_token = s.token;
+    return out;
+}
+
+SqlStore::EntryChange SqlStore::entryChange(const QString &entryId) const
+{
+    EntryChange c;
+    Connection conn(m_location.odbcConnectionString());
+    if (!conn.isOpen())
+        return c;
+    QSqlQuery q(conn.db());
+    if (!run(q, QStringLiteral("EXEC hv.EntryInfo @EntryId = ?"), {entryId}).ok() || !q.next())
+        return c;
+    c.found = true;
+    c.updatedBy = q.value(0).toString();
+    c.updatedAt = utc(q.value(1));
+    c.deleted = q.value(2).toBool();
+    return c;
 }
 
 } // namespace hvelv

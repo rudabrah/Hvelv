@@ -778,6 +778,118 @@ private slots:
         QCOMPARE(m_vault->sources().size(), before);
     }
 
+    // Synk og konflikter: et annet medlem endrer og sletter mens appen har databasen åpen.
+    void sharedSyncAndConflicts()
+    {
+        const QString server = qEnvironmentVariable("HVELV_SQL_SERVER");
+        if (server.isEmpty())
+            QSKIP("Sett HVELV_SQL_SERVER (f.eks. localhost) for å teste synk.");
+        const QString db = QStringLiteral("HvelvTest_sync_") + QUuid::createUuid().toString(QUuid::Id128).left(8);
+        const auto cleanup = qScopeGuard([&] { dropTestDatabases(server, {db}); });
+        const SqlLocation loc{server, db};
+
+        QSignalSpy finished(m_vault, &VaultController::connectionFinished);
+        m_vault->addSharedConnection(QStringLiteral("Synk"), server, db, QStringLiteral("Anne"), true);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 30000);
+        QVERIFY2(finished.first().at(0).toBool(), qPrintable(finished.first().at(1).toString()));
+        const QString key = m_vault->sources().last().toMap().value("key").toString();
+        const auto removeAfter = qScopeGuard([&] { m_vault->removeConnection(key); });
+
+        SharedIdentity bjorn;
+        QVERIFY(SqlStore::registerMember(loc, QStringLiteral("Bjørn"), bjorn).ok());
+        m_vault->refreshMembers(key);
+        const QVariantMap waiting = m_vault->members(key).at(1).toMap();
+        QVERIFY(m_vault->approveMember(key, waiting.value("id").toString(), waiting.value("fingerprint").toString()));
+
+        QVariantMap n = m_vault->newEntry(-1, key);
+        n["title"] = QStringLiteral("Delt konto");
+        n["password"] = QStringLiteral("fra-anne");
+        const QString id = m_vault->saveEntry(n);
+        QVERIFY2(!id.isEmpty(), qPrintable(m_vault->errorMessage()));
+        const QString localId = id.mid(key.size() + 1);
+
+        auto other = SqlStore::openShared(loc, bjorn);
+        QVERIFY2(other.result.ok(), qPrintable(other.result.message));
+        const auto bjornSaves = [&](const QString &password) {
+            auto s = other.store->fetchChanges(other.store->changeToken());
+            other.store->adopt(std::move(s), other.store->applyCount());
+            Entry e = *other.store->data().entry(localId);
+            e.password = password;
+            e.updatedAt = QDateTime::currentDateTimeUtc();
+            return other.store->apply({.upsertEntries = {e}}).ok();
+        };
+
+        // 1. Synk henter Bjørns endring.
+        QVERIFY(bjornSaves(QStringLiteral("fra-bjorn-1")));
+        QSignalSpy synced(m_vault, &VaultController::synced);
+        m_vault->syncNow();
+        QTRY_VERIFY_WITH_TIMEOUT(!synced.isEmpty(), 20000);
+        QVERIFY(synced.last().at(1).toBool());
+        QCOMPARE(m_vault->entry(id).value("password").toString(), QStringLiteral("fra-bjorn-1"));
+
+        // 2. Redigering startet før Bjørns endring, som synk har hentet: konflikt i appen.
+        QSignalSpy conflicts(m_vault, &VaultController::entryConflict);
+        QVariantMap mine = m_vault->entry(id);
+        mine["password"] = QStringLiteral("fra-anne-2");
+        QVERIFY(bjornSaves(QStringLiteral("fra-bjorn-2")));
+        synced.clear();
+        m_vault->syncNow();
+        QTRY_VERIFY_WITH_TIMEOUT(!synced.isEmpty(), 20000);
+        QCOMPARE(m_vault->saveEntry(mine), QString());
+        QCOMPARE(conflicts.size(), 1);
+        QVariantMap info = conflicts.first().at(0).toMap();
+        QVERIFY(!info.value("deleted").toBool());
+        QVERIFY(info.value("fields").toStringList().contains(QStringLiteral("Passord")));
+        QVERIFY(!info.value("updatedBy").toString().isEmpty());
+        QVERIFY(m_vault->errorMessage().contains(QStringLiteral("endret av")));
+
+        QObject *dialog = findByName(m_window, "conflictDialog");
+        QVERIFY(dialog);
+        QMetaObject::invokeMethod(dialog, "show", Q_ARG(QVariant, info));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        snap(QStringLiteral("ui-33-conflict"));
+        QMetaObject::invokeMethod(dialog, "close");
+
+        // «Lagre min versjon» overskriver Bjørns, som havner i passordhistorikken.
+        QCOMPARE(m_vault->resolveConflict(info.value("mine").toMap(), true), id);
+        QCOMPARE(m_vault->entry(id).value("password").toString(), QStringLiteral("fra-anne-2"));
+        auto check = SqlStore::openShared(loc, bjorn);
+        QCOMPARE(check.store->data().entry(localId)->password, QStringLiteral("fra-anne-2"));
+        QCOMPARE(check.store->data().entry(localId)->passwordHistory.first().password, QStringLiteral("fra-bjorn-2"));
+
+        // 3. Bjørn lagrer, og appen lagrer før neste synk: databasen avviser, appen henter og viser konflikt.
+        mine = m_vault->entry(id);
+        mine["notes"] = QStringLiteral("notat fra Anne");
+        QVERIFY(bjornSaves(QStringLiteral("fra-bjorn-3")));
+        conflicts.clear();
+        QCOMPARE(m_vault->saveEntry(mine), QString());
+        QCOMPARE(conflicts.size(), 1);
+        info = conflicts.first().at(0).toMap();
+        QCOMPARE(m_vault->entry(id).value("password").toString(), QStringLiteral("fra-bjorn-3")); // hentet
+        // «Bruk deres» lar Bjørns versjon stå.
+        QCOMPARE(m_vault->resolveConflict(info.value("mine").toMap(), false), id);
+        QCOMPARE(m_vault->entry(id).value("password").toString(), QStringLiteral("fra-bjorn-3"));
+
+        // 4. Bjørn sletter mens appen redigerer: «Lagre som ny» gir en ny oppføring.
+        mine = m_vault->entry(id);
+        mine["notes"] = QStringLiteral("viktig");
+        {
+            auto s = other.store->fetchChanges(other.store->changeToken());
+            other.store->adopt(std::move(s), other.store->applyCount());
+            QVERIFY(other.store->apply({.deleteEntryIds = {localId}}).ok());
+        }
+        conflicts.clear();
+        QCOMPARE(m_vault->saveEntry(mine), QString());
+        QCOMPARE(conflicts.size(), 1);
+        info = conflicts.first().at(0).toMap();
+        QVERIFY(info.value("deleted").toBool());
+        QVERIFY(m_vault->entry(id).isEmpty());
+        const QString recreated = m_vault->resolveConflict(info.value("mine").toMap(), true);
+        QVERIFY2(!recreated.isEmpty() && recreated != id, qPrintable(m_vault->errorMessage()));
+        QVERIFY(recreated.startsWith(key + ':'));
+        QCOMPARE(m_vault->entry(recreated).value("notes").toString(), QStringLiteral("viktig"));
+    }
+
     // Kopier filhvelvet til SQL Server, åpne det derfra, lagre, og opprett en ny tom database.
     void sqlServerFlow()
     {

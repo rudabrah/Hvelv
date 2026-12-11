@@ -91,6 +91,10 @@ VaultController::VaultController(QObject *parent)
     m_refreshTimer.setInterval(15 * 60 * 1000);
     connect(&m_refreshTimer, &QTimer::timeout, this, &VaultController::dailyRefresh);
 
+    // Henter endringer andre har gjort i SQL-databasene (vaultcontroller_sources.cpp).
+    m_syncTimer.setInterval(SyncIntervalMs);
+    connect(&m_syncTimer, &QTimer::timeout, this, [this] { syncAll(false); });
+
     qApp->installEventFilter(this);
     initAutoType();
 }
@@ -383,6 +387,7 @@ void VaultController::lock()
     m_breachesChecked = false;
     m_idleTimer.stop();
     m_refreshTimer.stop();
+    m_syncTimer.stop();
     if (!m_lastClipboard.isEmpty() && QGuiApplication::clipboard()->text() == m_lastClipboard)
         QGuiApplication::clipboard()->clear();
     m_lastClipboard.clear();

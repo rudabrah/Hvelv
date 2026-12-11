@@ -55,6 +55,7 @@ FocusScope {
     Shortcut { sequences: [StandardKey.Find]; onActivated: search.forceActiveFocus() }
     Shortcut { sequences: [StandardKey.New]; onActivated: templates.open() }
     Shortcut { sequence: "Ctrl+L"; onActivated: Vault.lock() }
+    Shortcut { sequences: [StandardKey.Refresh]; onActivated: Vault.syncNow() }
 
     Connections {
         target: Vault

@@ -179,6 +179,11 @@ public:
                                          const QString &displayName, bool create);
     Q_INVOKABLE void retryConnection(const QString &key); // f.eks. etter at du er godkjent
     Q_INVOKABLE void refreshMembers(const QString &key);
+    // Henter endringer fra alle SQL-databaser nå (ellers hvert 20. sekund).
+    Q_INVOKABLE void syncNow() { syncAll(true); }
+    // Etter entryConflict: keepMine lagrer din versjon over deres (eller som ny oppføring hvis
+    // den er slettet). Returnerer id-en som ble lagret, tom ellers.
+    Q_INVOKABLE QString resolveConflict(const QVariantMap &mine, bool keepMine);
     // Medlemmer i en åpen felles database: [{id, displayName, login, fingerprint, approved, isMe, registeredAt}]
     Q_INVOKABLE QVariantList members(const QString &key);
     // Godkjenner bare hvis fingeravtrykket fortsatt er det brukeren har sammenlignet.
@@ -232,6 +237,11 @@ signals:
     void masterPasswordChanged();
     void dataChanged();                     // oppføringer eller kontakter er endret
     void entryChanged(const QString &id);   // f.eks. nytt vedlegg
+    // Noen andre har endret eller slettet oppføringen du prøvde å lagre. info: {id, title,
+    // mine (kartet du prøvde å lagre), theirs (nåværende, tom hvis slettet), deleted,
+    // updatedBy, updatedAt, fields (navn på felt som er forskjellige)}.
+    void entryConflict(const QVariantMap &info);
+    void synced(const QString &key, bool changed); // etter hver henting fra en SQL-database
     void importPreviewReady(const QVariantMap &preview);
     void exportFinished(bool ok, const QString &message);
     void sourcesChanged();
@@ -265,6 +275,9 @@ private:
         bool shared = false;   // felles database (åpnes med nøkkelpar, ikke passord)
         bool pending = false;  // felles: venter på godkjenning
         QString fingerprint;   // felles: fingeravtrykket til din nøkkel
+        bool syncing = false;  // henter endringer i bakgrunnen
+        QString syncError;     // siste synkfeil (vises under «Databaser…»)
+        QDateTime lastSync;
     };
     static const QString MainKey;
     static QString sourceKeyOf(const QString &id);
@@ -285,6 +298,11 @@ private:
     void openShared(const QString &key, const hvelv::SharedIdentity &identity,
                     const std::function<void(bool, const QString &)> &done);
     static hvelv::SharedIdentity identityOf(const QJsonObject &connection);
+    void syncAll(bool manual);
+    void syncSource(const QString &key, bool manual);
+    bool syncSourceNow(const QString &key); // i GUI-tråden, ved konflikt
+    void afterSync(const QString &key, bool dataChanged, bool membersChanged);
+    void reportConflict(const QVariantMap &mine, const QString &id);
     // Åpner med opener i en arbeidstråd (passord eller nøkkelpar).
     void openSourceWith(const QString &key, std::function<hvelv::OpenedStore()> opener,
                         const std::function<void(bool, const QString &)> &done);
@@ -318,6 +336,9 @@ private:
     QTimer m_idleTimer;
     QTimer m_clipboardTimer;
     QTimer m_refreshTimer;
+    QTimer m_syncTimer;
+    static constexpr int SyncIntervalMs = 20 * 1000;
+    hvelv::VaultStore::Error m_lastCommitError = hvelv::VaultStore::Error::None;
     QString m_lastClipboard;
     QDate m_lastRefreshDate;
     QSet<QString> m_notified; // "id|yyyy-MM-dd"

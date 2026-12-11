@@ -1,6 +1,6 @@
 # Fase 2 – personlig og felles database i SQL Server
 
-Status: **2a, 2b, 2c og 2d-1 ferdige**, neste er 2d-2 (synk og konflikter). Sist oppdatert 2026-12-09.
+Status: **2a, 2b, 2c, 2d-1 og 2d-2 ferdige**, neste er 2d-3 (revisjonslogg). Sist oppdatert 2026-12-09.
 
 ## Krav
 
@@ -134,7 +134,7 @@ Leveres som SQL-skript til drift.
 | **2b** ✅ | Skjema + prosedyrer ([`sql/v1.sql`](../sql/v1.sql)), `SqlStore` (`src/core/sqlstore.h`), personlig database i SQL Server («SQL Server…» på opplåsingssiden), kopi fra `.hvelv` via «Eksporter». URL er foreløpig kryptert (åpent spørsmål 1). | Kan opprette, låse opp og bruke personlig database i SQL Server; tester mot lokal instans. |
 | **2c** ✅ | Flere tilkoblinger («Databaser…»): passord lagret kryptert i den personlige databasen og automatisk opplåsing, filter på database + merke på hver rad, søk på tvers, «Lagre i …», flytt/kopier (kontakter følger med). | Personlig fil/SQL og en annen database åpne samtidig. |
 | **2d-1** ✅ | Felles database ([`sql/shared.sql`](../sql/shared.sql)): `hv.Members`, `hv.AuditLog`, rollen `hvelv_user`. Hvert medlem har et X25519-nøkkelpar; den private nøkkelen lagres kryptert i den personlige databasen (tilkoblingslisten). Databasenøkkelen forsegles til hvert medlem (engangsnøkkel + BLAKE2b + XChaCha20-Poly1305, AD binder database/generasjon/medlem/nøkkel). Opprett / bli med under «Databaser…» → «Felles (SQL)»; «Medlemmer…» viser fingeravtrykk og godkjenning. | To nøkkelpar under samme Windows-pålogging deler oppføringer; byttet nøkkel og tukling oppdages (`tst_sql`, `tst_ui`). |
-| **2d-2** | Synk (hent endringer fra andre uten å låse på nytt) og konfliktdialog ved samtidig endring. | To medlemmer endrer samme oppføring; konflikten vises og løses. |
+| **2d-2** ✅ | Synk ([`sql/sync.sql`](../sql/sync.sql)): hver SQL-database sjekkes hvert 20. sekund (og på F5 / «Synkroniser nå») med `hv.ChangeToken`; ved endring hentes innholdet i en arbeidstråd og byttes inn. Eldre databaser får prosedyrene når eieren åpner dem. Konflikt oppdages både når redigeringen bygger på en eldre versjon enn den synk har hentet, og når databasen avviser lagringen (radversjon). Konfliktdialogen viser hvem/når og hvilke felt som er forskjellige: «Lagre min versjon», «Bruk deres» eller «Fortsett å redigere»; slettet → «Lagre som ny». | `syncPicksUpChanges`, `conflictThenSyncAndRetry`, `olderDatabaseGetsSyncProcedures` (`tst_sql`) og `sharedSyncAndConflicts` (`tst_ui`). |
 | **2d-3** | Revisjonslogg: appen logger vist/kopiert/Auto-Type/endret, og en loggvisning. | Hendelser vises i loggen. |
 | **2e** | E-post via SQL Agent + Database Mail; avgang med nøkkelbytte og fornyelsesliste. | Påminnelse sendes; tidligere bruker kan ikke lese nye data. |
 

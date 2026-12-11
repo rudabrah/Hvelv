@@ -4,6 +4,7 @@
 #include "crypto.h"
 #include "sqlstore.h"
 
+#include <QJsonObject>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
@@ -373,6 +374,104 @@ private slots:
         SqlLocation badServer = m_loc;
         badServer.server = QStringLiteral("finnes-ikke.invalid");
         QCOMPARE(SqlStore::open(badServer, "pw").result.error, VaultStore::Error::Io);
+    }
+
+    // ---- Synk ---------------------------------------------------------------------------------
+
+    // To åpne kopier av samme database (som to PC-er): endringer fra den ene hentes av den andre.
+    void syncPicksUpChanges()
+    {
+        auto a = createStore();
+        QVERIFY2(a.result.ok(), qPrintable(a.result.message));
+        auto b = SqlStore::open(m_loc, "pw");
+        QVERIFY(b.result.ok());
+        QVERIFY(!b.store->changeToken().isEmpty());
+
+        // Ingenting nytt
+        auto s = b.store->fetchChanges(b.store->changeToken());
+        QVERIFY(s.result.ok());
+        QVERIFY(!s.changed);
+
+        const Entry e = sampleEntry(QStringLiteral("Ny fra A"));
+        QVERIFY(a.store->apply({.upsertEntries = {e}}).ok());
+        s = b.store->fetchChanges(b.store->changeToken());
+        QVERIFY2(s.result.ok(), qPrintable(s.result.message));
+        QVERIFY(s.changed);
+        QVERIFY(b.store->adopt(std::move(s), b.store->applyCount()).data);
+        QCOMPARE(int(b.store->data().entries.size()), 1);
+        QCOMPARE(b.store->data().entries.first().password, e.password);
+        QVERIFY(!b.store->fetchChanges(b.store->changeToken()).changed);
+
+        // Sletting og innstillinger oppdages også.
+        QVERIFY(a.store->apply({.deleteEntryIds = {e.id}}).ok());
+        s = b.store->fetchChanges(b.store->changeToken());
+        QVERIFY(s.changed);
+        b.store->adopt(std::move(s), b.store->applyCount());
+        QVERIFY(b.store->data().entries.isEmpty());
+        ChangeSet settings;
+        settings.settings = QJsonObject{{"x", 1}};
+        QVERIFY(a.store->apply(settings).ok());
+        QVERIFY(b.store->fetchChanges(b.store->changeToken()).changed);
+
+        // Lagret lokalt mens vi hentet: det hentede forkastes.
+        s = b.store->fetchChanges(b.store->changeToken());
+        const quint64 before = b.store->applyCount();
+        QVERIFY(b.store->apply({.upsertEntries = {sampleEntry(QStringLiteral("Fra B"))}}).ok());
+        QVERIFY(!b.store->adopt(std::move(s), before).data);
+        QCOMPARE(int(b.store->data().entries.size()), 1);
+    }
+
+    void conflictThenSyncAndRetry()
+    {
+        auto a = createStore();
+        QVERIFY2(a.result.ok(), qPrintable(a.result.message));
+        Entry e = sampleEntry(QStringLiteral("Delt"));
+        QVERIFY(a.store->apply({.upsertEntries = {e}}).ok());
+        auto b = SqlStore::open(m_loc, "pw");
+        QVERIFY(b.result.ok());
+
+        Entry fromA = e;
+        fromA.password = QStringLiteral("endret-av-A");
+        QVERIFY(a.store->apply({.upsertEntries = {fromA}}).ok());
+
+        Entry fromB = e;
+        fromB.password = QStringLiteral("endret-av-B");
+        QCOMPARE(b.store->apply({.upsertEntries = {fromB}}).error, VaultStore::Error::Conflict);
+
+        const auto change = b.store->entryChange(e.id);
+        QVERIFY(change.found);
+        QVERIFY(!change.deleted);
+        QVERIFY(!change.updatedBy.isEmpty());
+
+        // Etter synk ser B As versjon, og kan velge å lagre sin egen over den.
+        auto s = b.store->fetchChanges(b.store->changeToken());
+        b.store->adopt(std::move(s), b.store->applyCount());
+        QCOMPARE(b.store->data().entry(e.id)->password, QStringLiteral("endret-av-A"));
+        QVERIFY(b.store->apply({.upsertEntries = {fromB}}).ok());
+        QVERIFY(SqlStore::open(m_loc, "pw").store->data().entry(e.id)->password == QStringLiteral("endret-av-B"));
+
+        // Slettet av A: B får konflikt, og entryChange sier at den er slettet.
+        auto s2 = a.store->fetchChanges(a.store->changeToken());
+        a.store->adopt(std::move(s2), a.store->applyCount());
+        QVERIFY(a.store->apply({.deleteEntryIds = {e.id}}).ok());
+        QCOMPARE(b.store->apply({.upsertEntries = {fromB}}).error, VaultStore::Error::Conflict);
+        QVERIFY(b.store->entryChange(e.id).deleted);
+    }
+
+    // Databaser laget før 2d-2 får synk-prosedyrene når eieren åpner dem.
+    void olderDatabaseGetsSyncProcedures()
+    {
+        auto a = createStore();
+        QVERIFY2(a.result.ok(), qPrintable(a.result.message));
+        {
+            RawSql sql(m_loc);
+            QVERIFY(sql.exec(QStringLiteral("DROP PROCEDURE hv.ChangeToken")));
+            QVERIFY(sql.exec(QStringLiteral("DROP PROCEDURE hv.EntryInfo")));
+        }
+        QVERIFY(a.store->fetchChanges({}).changed); // uten token: alt hentes
+        auto b = SqlStore::open(m_loc, "pw");
+        QVERIFY(b.result.ok());
+        QVERIFY(!b.store->changeToken().isEmpty());
     }
 
     // ---- Felles database ----------------------------------------------------------------------

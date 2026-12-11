@@ -63,7 +63,19 @@ AppDialog {
         anchors.fill: parent
         spacing: 8
 
-        SectionHeader { text: "Åpne databaser" }
+        RowLayout {
+            Layout.fillWidth: true
+            SectionHeader { text: "Åpne databaser"; Layout.fillWidth: true }
+            Button {
+                objectName: "syncNowButton"
+                text: "Synkroniser nå"
+                flat: true
+                visible: Vault.sources.some(s => s.isSql && s.open)
+                onClicked: Vault.syncNow()
+                ToolTip.visible: hovered
+                ToolTip.text: "SQL-databaser sjekkes for endringer fra andre hvert 20. sekund. (F5)"
+            }
+        }
         Repeater {
             model: Vault.sources
             delegate: RowLayout {
@@ -94,6 +106,14 @@ AppDialog {
                         color: srcRow.modelData.pending ? "#9d5d00" : palette.placeholderText
                         font.pixelSize: 12
                         font.family: srcRow.modelData.pending ? "Consolas" : font.family
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                    }
+                    Label {
+                        visible: srcRow.modelData.open && srcRow.modelData.syncError !== ""
+                        text: "Synk feilet: " + srcRow.modelData.syncError
+                        color: "#c42b1c"
+                        font.pixelSize: 12
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
                     }

@@ -119,6 +119,8 @@ QVariantList VaultController::sources() const
             {QStringLiteral("shared"), s.shared},
             {QStringLiteral("pending"), s.pending},
             {QStringLiteral("fingerprint"), s.fingerprint},
+            {QStringLiteral("syncError"), s.syncError},
+            {QStringLiteral("lastSync"), s.lastSync},
         };
     }
     return out;
@@ -199,6 +201,7 @@ void VaultController::qualifyChanges(const QString &key, ChangeSet &changes)
 
 bool VaultController::commit(const ChangeSet &changes)
 {
+    m_lastCommitError = VaultStore::Error::None;
     if (!isUnlocked())
         return false;
     if (m_busy) {
@@ -252,6 +255,7 @@ bool VaultController::commit(const ChangeSet &changes)
 
     const VaultStore::Result r = src->store->apply(local);
     if (!r.ok()) {
+        m_lastCommitError = r.error;
         setError(src->key == MainKey ? QStringLiteral("Kunne ikke lagre hvelvet: %1").arg(r.message)
                                      : QStringLiteral("Kunne ikke lagre i «%1»: %2").arg(src->name, r.message));
         return false;
@@ -292,6 +296,7 @@ void VaultController::startMain(std::shared_ptr<VaultStore> store)
             openSource(s.key, c.value(QStringLiteral("password")).toString().toUtf8(), false, {});
     }
     emit sourcesChanged();
+    m_syncTimer.start();
 }
 
 void VaultController::openSource(const QString &key, const QByteArray &password, bool create,
@@ -679,6 +684,181 @@ bool VaultController::removeConnection(const QString &key)
 QString VaultController::displayPath(const QUrl &file) const
 {
     return QDir::toNativeSeparators(localPath(file));
+}
+
+// --- Synk ---
+//
+// Hvert 20. sekund (og på «Synkroniser nå») spør hver SQL-database om noe er endret
+// (hv.ChangeToken). I så fall hentes innholdet på nytt i en arbeidstråd og byttes inn her.
+// Lagring bruker radversjoner, så en endring basert på gammel versjon gir konflikt i stedet for
+// å overskrive. Konflikten vises med entryConflict, og brukeren velger.
+
+void VaultController::syncAll(bool manual)
+{
+    if (!isUnlocked())
+        return;
+    int count = 0;
+    for (const auto &s : std::as_const(m_sources))
+        if (std::dynamic_pointer_cast<SqlStore>(s.store)) {
+            syncSource(s.key, manual);
+            ++count;
+        }
+    if (manual && count == 0)
+        emit toast(QStringLiteral("Ingen SQL-databaser å synkronisere."));
+}
+
+void VaultController::syncSource(const QString &key, bool manual)
+{
+    Source *s = source(key);
+    const auto store = s ? std::dynamic_pointer_cast<SqlStore>(s->store) : nullptr;
+    if (!store || s->syncing || s->opening)
+        return;
+    s->syncing = true;
+    const QByteArray token = store->changeToken();
+    const quint64 basedOn = store->applyCount();
+    const int generation = m_generation;
+
+    auto *watcher = new QFutureWatcher<SqlStore::Snapshot>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, key, generation, store, basedOn, manual] {
+        SqlStore::Snapshot snap = watcher->result();
+        watcher->deleteLater();
+        Source *s = source(key);
+        if (generation != m_generation || !s || s->store != store)
+            return;
+        s->syncing = false;
+        if (!snap.result.ok()) {
+            const bool changed = s->syncError != snap.result.message;
+            s->syncError = snap.result.message;
+            if (changed)
+                emit sourcesChanged();
+            if (manual)
+                emit toast(QStringLiteral("Kunne ikke synkronisere «%1»: %2").arg(s->name, snap.result.message));
+            emit synced(key, false);
+            return;
+        }
+        const bool hadError = !s->syncError.isEmpty();
+        s->syncError.clear();
+        s->lastSync = QDateTime::currentDateTime();
+        const auto adopted = store->adopt(std::move(snap), basedOn);
+        afterSync(key, adopted.data, adopted.members || hadError);
+        if (manual)
+            emit toast(adopted.data ? QStringLiteral("«%1»: nye endringer er hentet.").arg(sourceName(key))
+                                    : QStringLiteral("«%1» er oppdatert.").arg(sourceName(key)));
+        emit synced(key, adopted.data);
+    });
+    watcher->setFuture(QtConcurrent::run([store, token] { return store->fetchChanges(token); }));
+}
+
+bool VaultController::syncSourceNow(const QString &key)
+{
+    Source *s = source(key);
+    const auto store = s ? std::dynamic_pointer_cast<SqlStore>(s->store) : nullptr;
+    if (!store)
+        return false;
+    SqlStore::Snapshot snap = store->fetchChanges(store->changeToken());
+    if (!snap.result.ok())
+        return false;
+    const auto adopted = store->adopt(std::move(snap), store->applyCount());
+    afterSync(key, adopted.data, adopted.members);
+    return true;
+}
+
+void VaultController::afterSync(const QString &key, bool dataChanged, bool membersChanged)
+{
+    Q_UNUSED(key)
+    if (dataChanged) {
+        rebuildMerged();
+        refreshModels(); // sender også sourcesChanged
+        checkReminders();
+    } else if (membersChanged) {
+        emit sourcesChanged();
+    }
+}
+
+namespace {
+
+QString fieldLabel(const QString &key)
+{
+    static const QHash<QString, QString> labels{
+        {"title", "Navn"}, {"type", "Type"}, {"url", "URL"}, {"customer", "Kunde"}, {"system", "System"},
+        {"environment", "Miljø"}, {"tags", "Tagger"}, {"username", "Brukernavn"}, {"password", "Passord"},
+        {"fields", "Typefelt"}, {"customFields", "Egne felt"}, {"twoFactorPlatform", "2FA-plattform"},
+        {"totpSecret", "TOTP"}, {"contactIds", "Kontakter"}, {"owner", "Ansvarlig"}, {"expiresAt", "Utløper"},
+        {"reminderDays", "Påminnelse"}, {"reminderChannel", "Varslingskanal"},
+        {"renewalProcedure", "Fornyelse"}, {"notes", "Notater"}};
+    return labels.value(key, key);
+}
+
+} // namespace
+
+void VaultController::reportConflict(const QVariantMap &mine, const QString &id)
+{
+    const Entry *theirs = data().entry(id);
+    QVariantMap info{{"id", id},
+                     {"title", mine.value(QStringLiteral("title")).toString()},
+                     {"mine", mine},
+                     {"theirs", theirs ? entry(id) : QVariantMap{}},
+                     {"deleted", theirs == nullptr}};
+    QString who;
+    const Source *s = source(sourceKeyOf(id));
+    if (const auto store = s ? std::dynamic_pointer_cast<SqlStore>(s->store) : nullptr) {
+        const auto change = store->entryChange(localIdOf(id));
+        if (change.found) {
+            who = change.updatedBy;
+            info.insert(QStringLiteral("updatedBy"), change.updatedBy);
+            info.insert(QStringLiteral("updatedAt"), change.updatedAt.toLocalTime());
+            if (change.deleted)
+                info.insert(QStringLiteral("deleted"), true);
+        }
+    }
+
+    // Felt som er forskjellige i din og deres versjon (verdiene vises ikke – de kan være hemmelige).
+    QStringList fields;
+    if (theirs) {
+        QVariantMap clean = mine;
+        for (const char *k : {"daysLeft", "expiryStatus", "contacts", "typeLabel", "source", "sourceName", "stored"})
+            clean.remove(QString::fromLatin1(k));
+        const QJsonObject a = Entry::fromJson(QJsonObject::fromVariantMap(clean)).toJson(false);
+        const QJsonObject b = theirs->toJson(false);
+        static const QSet<QString> ignored{"id", "createdAt", "updatedAt", "passwordChangedAt", "passwordHistory",
+                                           "attachments"};
+        QSet<QString> keys;
+        for (const auto &k : a.keys())
+            keys.insert(k);
+        for (const auto &k : b.keys())
+            keys.insert(k);
+        for (const auto &k : std::as_const(keys))
+            if (!ignored.contains(k) && a.value(k) != b.value(k))
+                fields << fieldLabel(k);
+        fields.sort(Qt::CaseInsensitive);
+    }
+    info.insert(QStringLiteral("fields"), fields);
+
+    const bool deleted = info.value(QStringLiteral("deleted")).toBool();
+    const QString by = who.isEmpty() ? QStringLiteral("noen andre") : who;
+    setError(deleted ? QStringLiteral("«%1» er slettet av %2 mens du redigerte.").arg(info.value("title").toString(), by)
+                     : QStringLiteral("«%1» er endret av %2 mens du redigerte.").arg(info.value("title").toString(), by));
+    emit entryConflict(info);
+}
+
+QString VaultController::resolveConflict(const QVariantMap &mine, bool keepMine)
+{
+    clearError();
+    const QString id = mine.value(QStringLiteral("id")).toString();
+    if (!keepMine)
+        return data().entry(id) ? id : QString();
+    QVariantMap m = mine;
+    if (const Entry *theirs = data().entry(id)) {
+        // Lagre over deres versjon: din versjon bygger nå på den.
+        m.insert(QStringLiteral("updatedAt"), theirs->toJson(false).value(QStringLiteral("updatedAt")).toString());
+        m.insert(QStringLiteral("stored"), true);
+    } else {
+        // Slettet: lagres som ny oppføring (en slettet id kan ikke gjenbrukes i SQL).
+        m.insert(QStringLiteral("id"), newUuid());
+        m.insert(QStringLiteral("source"), sourceKeyOf(id));
+        m.remove(QStringLiteral("stored"));
+    }
+    return saveEntry(m);
 }
 
 // --- Flytt og kopier mellom databaser ---

@@ -125,6 +125,7 @@ QVariantMap VaultController::entry(const QString &id) const
     m[QStringLiteral("typeLabel")] = entrytypes::type(e->type)[QStringLiteral("label")].toString();
     m[QStringLiteral("source")] = sourceKeyOf(e->id);
     m[QStringLiteral("sourceName")] = sourceName(sourceKeyOf(e->id));
+    m[QStringLiteral("stored")] = true; // lagret fra før: updatedAt er versjonen redigeringen bygger på
     return m;
 }
 
@@ -134,9 +135,11 @@ QString VaultController::saveEntry(const QVariantMap &map)
         return {};
 
     QVariantMap clean = map;
-    for (const char *k : {"daysLeft", "expiryStatus", "contacts", "typeLabel", "attachments", "passwordHistory"})
+    for (const char *k : {"daysLeft", "expiryStatus", "contacts", "typeLabel", "attachments", "passwordHistory", "stored"})
         clean.remove(QString::fromLatin1(k));
     Entry e = Entry::fromJson(QJsonObject::fromVariantMap(clean));
+    const bool wasStored = map.value(QStringLiteral("stored")).toBool();
+    const QDateTime base = e.updatedAt; // versjonen redigeringen startet fra
 
     e.title = e.title.trimmed();
     if (e.title.isEmpty()) {
@@ -175,6 +178,15 @@ QString VaultController::saveEntry(const QVariantMap &map)
     e.contactIds.removeIf([this, &key](const QString &cid) { return !data().contact(cid) || sourceKeyOf(cid) != key; });
     e.contactIds.removeDuplicates();
 
+    // Endret eller slettet (f.eks. av en kollega, hentet ved synk) siden redigeringen startet.
+    if (wasStored) {
+        const Entry *current = data().entry(e.id);
+        if (!current || Entry::fromJson(current->toJson(false)).updatedAt != base) {
+            reportConflict(map, e.id);
+            return {};
+        }
+    }
+
     const QDateTime now = QDateTime::currentDateTimeUtc();
     if (const Entry *existing = data().entry(e.id)) {
         e.attachments = existing->attachments; // endres bare via add/removeAttachment
@@ -189,8 +201,12 @@ QString VaultController::saveEntry(const QVariantMap &map)
         e.updatedAt = now;
     }
 
-    if (!commit({.upsertEntries = {e}}))
+    if (!commit({.upsertEntries = {e}})) {
+        // Lagret av noen andre siden siste synk: hent nå og la brukeren velge.
+        if (m_lastCommitError == VaultStore::Error::Conflict && wasStored && syncSourceNow(key))
+            reportConflict(map, e.id);
         return {};
+    }
     clearError();
     m_model->upsert(e);
     afterDataChange();
