@@ -195,6 +195,12 @@ public:
     // Revisjonslogg for en felles database: [{at, who, login, action, entryId, title, detail}], nyeste først.
     Q_INVOKABLE QVariantList auditLog(const QString &key, const QString &entryId = {}, int limit = 500);
     Q_INVOKABLE void checkSharedHealth(const QString &key); // henter alt (logges som «helsesjekk»)
+    // Avgang: fjerner medlemmet (godkjent: med nøkkelbytte) -> memberRemoved.
+    Q_INVOKABLE void removeMember(const QString &key, const QString &memberId);
+    // Det et tidligere medlem har brukt: [{entryId, title, customer, system, lastAccess, actions, viaBulk, renewed}]
+    Q_INVOKABLE QVariantList renewalList(const QString &key, const QString &memberId);
+    Q_INVOKABLE bool markRenewed(const QString &key, const QString &entryId, const QString &memberId);
+    Q_INVOKABLE void showEntry(const QString &id); // -> showEntryRequested (lukker dialoger, velger oppføringen)
     // Godkjenner bare hvis fingeravtrykket fortsatt er det brukeren har sammenlignet.
     Q_INVOKABLE bool approveMember(const QString &key, const QString &memberId, const QString &fingerprint);
     Q_INVOKABLE bool removeConnection(const QString &key); // sletter ikke selve databasen
@@ -251,6 +257,8 @@ signals:
     // updatedBy, updatedAt, fields (navn på felt som er forskjellige)}.
     void entryConflict(const QVariantMap &info);
     void secretsReady(const QString &id, bool ok, const QString &message);
+    void memberRemoved(const QString &key, const QString &memberId, bool ok, const QString &message);
+    void showEntryRequested(const QString &id);
     void synced(const QString &key, bool changed); // etter hver henting fra en SQL-database
     void importPreviewReady(const QVariantMap &preview);
     void exportFinished(bool ok, const QString &message);

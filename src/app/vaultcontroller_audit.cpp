@@ -216,3 +216,114 @@ QVariantList VaultController::sharedHealthPending() const
     }
     return out;
 }
+
+// --- Avgang ---
+//
+// Et godkjent medlem fjernes sammen med et nøkkelbytte (alt krypteres på nytt i én transaksjon i en
+// arbeidstråd). Etterpå kan man se hva medlemmet har brukt, ifølge revisjonsloggen (til informasjon).
+
+void VaultController::removeMember(const QString &key, const QString &memberId)
+{
+    const auto store = sharedStore(key);
+    Source *s = source(key);
+    if (!store || !s || m_busy)
+        return;
+    QString name;
+    bool approved = false;
+    for (const Member &m : store->members())
+        if (m.id == memberId) {
+            name = m.displayName;
+            approved = m.approved;
+        }
+    clearError();
+
+    if (!approved) { // venter på godkjenning: avvises uten nøkkelbytte
+        const auto r = store->rejectMember(memberId);
+        if (!r.ok())
+            setError(QStringLiteral("Kunne ikke avvise: %1").arg(r.message));
+        emit sourcesChanged();
+        emit memberRemoved(key, memberId, r.ok(), r.ok() ? QStringLiteral("«%1» er avvist.").arg(name) : r.message);
+        return;
+    }
+
+    setBusy(true);
+    s->syncing = true; // ingen synk mens nøkkelen byttes
+    const int generation = m_generation;
+    auto *watcher = new QFutureWatcher<SqlStore::Rotation>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, key, memberId, name, store, generation] {
+        SqlStore::Rotation rotation = watcher->result();
+        watcher->deleteLater();
+        setBusy(false);
+        Source *s = source(key);
+        if (s)
+            s->syncing = false;
+        if (generation != m_generation || !s || s->store != store)
+            return;
+        if (!rotation.result.ok()) {
+            setError(QStringLiteral("Kunne ikke fjerne «%1»: %2").arg(name, rotation.result.message));
+            emit memberRemoved(key, memberId, false, rotation.result.message);
+            return;
+        }
+        store->adoptRotation(std::move(rotation));
+        s->syncError.clear();
+        store->refreshMembers();
+        syncSourceNow(key); // nye radversjoner og chiffer
+        emit sourcesChanged();
+        emit memberRemoved(key, memberId, true,
+                           QStringLiteral("«%1» er fjernet, og databasenøkkelen er byttet.").arg(name));
+    });
+    watcher->setFuture(QtConcurrent::run([store, memberId] { return store->removeMemberAndRotate(memberId); }));
+}
+
+QVariantList VaultController::renewalList(const QString &key, const QString &memberId)
+{
+    QVariantList out;
+    const auto store = sharedStore(key);
+    if (!store)
+        return out;
+    VaultStore::Result error;
+    const auto items = store->memberAccess(memberId, &error);
+    if (!error.ok()) {
+        setError(QStringLiteral("Kunne ikke hente oversikten: %1").arg(error.message));
+        return out;
+    }
+    for (const auto &item : items) {
+        const QString id = qualify(key, item.entryId);
+        const Entry *e = data().entry(id);
+        if (!e)
+            continue;
+        out << QVariantMap{
+            {QStringLiteral("entryId"), id},
+            {QStringLiteral("title"), e->title},
+            {QStringLiteral("customer"), e->customer},
+            {QStringLiteral("system"), e->system},
+            {QStringLiteral("lastAccess"), item.lastAccess.toLocalTime()},
+            {QStringLiteral("actions"), item.actions.join(QStringLiteral(", "))},
+            {QStringLiteral("viaBulk"), item.viaBulk},
+            {QStringLiteral("renewed"), item.renewed},
+        };
+    }
+    std::sort(out.begin(), out.end(), [](const QVariant &a, const QVariant &b) {
+        const QVariantMap x = a.toMap(), y = b.toMap();
+        if (x.value("renewed").toBool() != y.value("renewed").toBool())
+            return !x.value("renewed").toBool(); // det som gjenstår, først
+        return QString::localeAwareCompare(x.value("title").toString(), y.value("title").toString()) < 0;
+    });
+    return out;
+}
+
+bool VaultController::markRenewed(const QString &key, const QString &entryId, const QString &memberId)
+{
+    const auto store = sharedStore(key);
+    if (!store)
+        return false;
+    const auto r = store->logEvent(QStringLiteral("fornyet"), localIdOf(entryId), memberId);
+    if (!r.ok())
+        setError(QStringLiteral("Kunne ikke merke som fornyet: %1").arg(r.message));
+    return r.ok();
+}
+
+void VaultController::showEntry(const QString &id)
+{
+    emit showEntryRequested(id);
+}

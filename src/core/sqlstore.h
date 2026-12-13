@@ -67,7 +67,7 @@ struct Member
 class SqlStore final : public VaultStore
 {
 public:
-    static constexpr int SchemaVersion = 2;
+    static constexpr int SchemaVersion = 3;
 
     struct OpenResult
     {
@@ -131,6 +131,30 @@ public:
     };
     QList<AuditRow> auditLog(const QString &entryId, int limit, Result *error = nullptr) const;
 
+    // ---- Avgang (felles database) ----
+    // Fjerner et godkjent medlem og bytter databasenøkkelen i én transaksjon: alt krypteres på nytt
+    // og nøkkelen pakkes inn til de gjenværende. Kan kjøres i en arbeidstråd; adoptRotation i eiertråden.
+    struct Rotation
+    {
+        Result result;
+        QByteArray key;
+        int keyGeneration = 0;
+    };
+    Rotation removeMemberAndRotate(const QString &memberId) const;
+    void adoptRotation(Rotation &&rotation);
+    // Avviser et medlem som venter på godkjenning (ingen nøkkel å bytte).
+    Result rejectMember(const QString &memberId);
+    // Oppføringer et (tidligere) medlem har brukt, fra revisjonsloggen, så de kan fornyes.
+    struct AccessItem
+    {
+        QString entryId;
+        QDateTime lastAccess;
+        QStringList actions;
+        bool viaBulk = false;  // bare via eksport/helsesjekk/nøkkelbytte (alt på en gang)
+        bool renewed = false;  // merket «fornyet» etter siste bruk
+    };
+    QList<AccessItem> memberAccess(const QString &memberId, Result *error = nullptr) const;
+
     // ---- Synk ----
     // Det som er hentet fra databasen. fetchChanges kan kjøres i en arbeidstråd (leser bare
     // nøkkel og adresse); adopt kjøres i tråden som eier objektet.
@@ -184,6 +208,8 @@ private:
     static OpenResult createDatabase(const SqlLocation &location, const char *kind, const QStringList &scripts,
                                      const std::function<Result(QSqlDatabase &, SqlStore &)> &initKeys);
     // Leser innstillinger, kontakter, koblinger, vedlegg og oppføringer med m_key.
+    SecretFetch fetchSecretsWith(const QSqlDatabase &db, const QString &entryId, const QString &action,
+                                 const QString &detail) const;
     Result loadContent(const QSqlDatabase &db, const QByteArray &settingsPayload, VaultData &data,
                        QHash<QString, QByteArray> &entryRowVer, QHash<QString, QByteArray> &contactRowVer,
                        QStringList &rejected) const;

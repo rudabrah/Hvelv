@@ -13,6 +13,9 @@ AppDialog {
 
     title: "Revisjonslogg"
     modal: true
+    // Kan åpnes fra en annen dialog: plasseres i hele vinduet.
+    parent: Overlay.overlay
+    anchors.centerIn: parent
     width: Math.min(860, parent ? parent.width - 60 : 860)
     height: Math.min(640, parent ? parent.height - 60 : 640)
     standardButtons: Dialog.Close

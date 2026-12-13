@@ -63,6 +63,15 @@ FocusScope {
     Connections {
         target: Vault
         function onShowAttentionRequested() { Vault.entries.filter = "attention" }
+        function onShowEntryRequested(id) {
+            Vault.entries.filter = "all"
+            Vault.entries.ownerFilter = ""
+            Vault.entries.customerFilter = ""
+            Vault.entries.sourceFilter = ""
+            search.text = ""
+            page.editing = false
+            page.select(id)
+        }
     }
 
     ColumnLayout {

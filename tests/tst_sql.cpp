@@ -777,7 +777,7 @@ private slots:
         QCOMPARE(cols.first().at(2).toString(), QStringLiteral("[\"a\",\"b\"]"));
         QCOMPARE(cols.first().at(3).toInt(), 2);
         QCOMPARE(sql.rows(QStringLiteral("SELECT Value FROM hv.Meta WHERE Name = N'SchemaVersion'")).first().first().toString(),
-                 QStringLiteral("2"));
+                 QString::number(SqlStore::SchemaVersion));
 
         // Lagring og ny åpning virker i det nye formatet.
         Entry changed = *e;
@@ -786,6 +786,145 @@ private slots:
         auto again = SqlStore::open(m_loc, "pw");
         QVERIFY(again.result.ok());
         QCOMPARE(again.store->data().entry(good.id)->notes, QStringLiteral("etter oppgradering"));
+    }
+
+    // Avgang: et medlem fjernes, databasenøkkelen byttes og alt krypteres på nytt. Det fjernede
+    // medlemmet mister tilgangen; de andre leser alt som før; fornyelseslisten viser det medlemmet brukte.
+    void sharedRemoveMemberRotatesKey()
+    {
+        SharedIdentity anne;
+        auto created = SqlStore::createShared(m_loc, QStringLiteral("Anne"), anne);
+        QVERIFY2(created.result.ok(), qPrintable(created.result.message));
+        Contact c = Contact::createNew();
+        c.name = QStringLiteral("Kontakt");
+        c.notes = QStringLiteral("Kontaktnotat");
+        Entry a = sampleEntry(QStringLiteral("Brukt av Bjørn"));
+        a.contactIds = {c.id};
+        Attachment att;
+        att.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        att.name = QStringLiteral("x.pfx");
+        att.data = "vedlegg";
+        a.attachments << att;
+        const Entry b = sampleEntry(QStringLiteral("Ikke brukt"));
+        QVERIFY(created.store->apply({.upsertEntries = {a, b}, .upsertContacts = {c},
+                                      .settings = QJsonObject{{"x", 1}}}).ok());
+
+        // Bjørn og Carl er godkjent, Dora venter.
+        SharedIdentity bjorn, carl, dora;
+        QVERIFY(SqlStore::registerMember(m_loc, QStringLiteral("Bjørn"), bjorn).ok());
+        QVERIFY(SqlStore::registerMember(m_loc, QStringLiteral("Carl"), carl).ok());
+        QVERIFY(SqlStore::registerMember(m_loc, QStringLiteral("Dora"), dora).ok());
+        QVERIFY(created.store->refreshMembers().ok());
+        for (const Member &m : created.store->members())
+            if (m.id == bjorn.memberId || m.id == carl.memberId)
+                QVERIFY(created.store->approveMember(m.id, m.publicKey).ok());
+
+        // Bjørn bruker oppføring a.
+        auto bj = SqlStore::openShared(m_loc, bjorn);
+        QVERIFY(bj.result.ok());
+        bj.store->adoptSecrets(bj.store->fetchSecrets(a.id, QStringLiteral("åpnet")));
+        QVERIFY(bj.store->logEvent(QStringLiteral("kopiert"), a.id, QStringLiteral("passord")).ok());
+        auto carlBefore = SqlStore::openShared(m_loc, carl); // har den gamle nøkkelen
+        QVERIFY(carlBefore.result.ok());
+
+        // Kan ikke fjerne seg selv, eller et medlem som venter (det avvises).
+        QVERIFY(!created.store->removeMemberAndRotate(anne.memberId).result.ok());
+        QVERIFY(!created.store->removeMemberAndRotate(dora.memberId).result.ok());
+
+        // Anne fjerner Bjørn.
+        auto rotation = created.store->removeMemberAndRotate(bjorn.memberId);
+        QVERIFY2(rotation.result.ok(), qPrintable(rotation.result.message));
+        QCOMPARE(rotation.keyGeneration, 2);
+        created.store->adoptRotation(std::move(rotation));
+        QVERIFY(created.store->adopt(created.store->fetchChanges(created.store->changeToken()), created.store->applyCount()).data);
+        QVERIFY(created.store->refreshMembers().ok());
+
+        RawSql sql(m_loc);
+        QCOMPARE(sql.rows(QStringLiteral("SELECT Value FROM hv.Meta WHERE Name = N'KeyGeneration'")).first().first().toString(),
+                 QStringLiteral("2"));
+        for (const QString table : {QStringLiteral("hv.Entries"), QStringLiteral("hv.Contacts"), QStringLiteral("hv.Attachments")})
+            QVERIFY(sql.rows(QStringLiteral("SELECT 1 FROM %1 WHERE KeyGeneration <> 2 AND Payload IS NOT NULL").arg(table)).isEmpty());
+        const auto bjornRow = sql.rows(QStringLiteral("SELECT IsActive, WrappedKey FROM hv.Members WHERE MemberId = N'%1'").arg(bjorn.memberId));
+        QCOMPARE(bjornRow.first().at(0).toInt(), 0);
+        QVERIFY(bjornRow.first().at(1).isNull());
+
+        // Bjørn er ute: verken synk eller ny åpning virker.
+        QVERIFY(!bj.store->fetchChanges(bj.store->changeToken()).result.ok());
+        QVERIFY(!SqlStore::openShared(m_loc, bjorn).result.ok());
+        // Carls app med gammel nøkkel kan verken lese det nye eller lagre (det ville vært kryptert med en
+        // nøkkel Bjørn kjenner). Databasen avviser lagring med gammel nøkkelgenerasjon.
+        auto staleRead = carlBefore.store->fetchSecrets(b.id, QStringLiteral("åpnet"));
+        QVERIFY(staleRead.entries.isEmpty());
+        QCOMPARE(carlBefore.store->apply({.upsertEntries = {sampleEntry(QStringLiteral("Med gammel nøkkel"))}}).error,
+                 VaultStore::Error::NotApproved);
+
+        // Carl åpner på nytt og leser alt; Anne kan fortsatt lagre.
+        auto carlAfter = SqlStore::openShared(m_loc, carl);
+        QVERIFY2(carlAfter.result.ok(), qPrintable(carlAfter.result.message));
+        carlAfter.store->adoptSecrets(carlAfter.store->fetchSecrets({}, QStringLiteral("åpnet")));
+        const Entry *readA = carlAfter.store->data().entry(a.id);
+        QCOMPARE(readA->password, a.password);
+        QCOMPARE(readA->attachments.first().data, att.data);
+        QCOMPARE(carlAfter.store->data().contacts.first().notes, c.notes);
+        QCOMPARE(carlAfter.store->data().settings.value("x").toInt(), 1);
+        created.store->adoptSecrets(created.store->fetchSecrets(b.id, QStringLiteral("åpnet")));
+        Entry bNew = *created.store->data().entry(b.id);
+        bNew.notes = QStringLiteral("etter nøkkelbytte");
+        QVERIFY2(created.store->apply({.upsertEntries = {bNew}}).ok(), "Anne skal kunne lagre med ny nøkkel");
+
+        // Dora godkjennes etter nøkkelbyttet og får den nye nøkkelen.
+        for (const Member &m : created.store->members())
+            if (m.id == dora.memberId)
+                QVERIFY(created.store->approveMember(m.id, m.publicKey).ok());
+        QVERIFY(SqlStore::openShared(m_loc, dora).result.ok());
+
+        // Fornyelseslisten: a er brukt av Bjørn, b ikke.
+        VaultStore::Result error;
+        auto access = created.store->memberAccess(bjorn.memberId, &error);
+        QVERIFY2(error.ok(), qPrintable(error.message));
+        QCOMPARE(access.size(), 1);
+        QCOMPARE(access.first().entryId, a.id);
+        QVERIFY(access.first().actions.contains(QStringLiteral("åpnet")));
+        QVERIFY(access.first().actions.contains(QStringLiteral("kopiert")));
+        QVERIFY(!access.first().renewed);
+        QVERIFY(created.store->logEvent(QStringLiteral("fornyet"), a.id, bjorn.memberId).ok());
+        QVERIFY(created.store->memberAccess(bjorn.memberId).first().renewed);
+        // Den som byttet nøkkel, har hentet alt (vises som «nøkkelbytte» for alle oppføringene).
+        const auto annes = created.store->memberAccess(anne.memberId);
+        QCOMPARE(annes.size(), 2);
+
+        // Loggen: fjernet og nøkkelbytte, med navnet på den som ble fjernet.
+        QStringList fjernet;
+        for (const auto &row : created.store->auditLog({}, 200))
+            if (row.action == QStringLiteral("fjernet") || row.action == QStringLiteral("nøkkelbytte"))
+                fjernet << row.action + QLatin1Char(':') + row.detail;
+        QVERIFY(fjernet.contains(QStringLiteral("fjernet:Bjørn")));
+        QVERIFY(fjernet.contains(QStringLiteral("nøkkelbytte:Bjørn")));
+    }
+
+    // Et medlem som venter på godkjenning, kan avvises uten nøkkelbytte.
+    void sharedRejectPendingMember()
+    {
+        SharedIdentity anne, eve;
+        auto created = SqlStore::createShared(m_loc, QStringLiteral("Anne"), anne);
+        QVERIFY(created.result.ok());
+        QVERIFY(SqlStore::registerMember(m_loc, QStringLiteral("Eve"), eve).ok());
+        QVERIFY(created.store->rejectMember(eve.memberId).ok());
+        for (const Member &m : created.store->members())
+            if (m.id == eve.memberId)
+                QVERIFY(!m.active);
+        QVERIFY(!SqlStore::openShared(m_loc, eve).result.ok());
+        RawSql sql(m_loc);
+        QCOMPARE(sql.rows(QStringLiteral("SELECT Value FROM hv.Meta WHERE Name = N'KeyGeneration'")).first().first().toString(),
+                 QStringLiteral("1"));
+        // Et godkjent medlem kan ikke fjernes uten nøkkelbytte (utenfor transaksjon).
+        SharedIdentity frank;
+        QVERIFY(SqlStore::registerMember(m_loc, QStringLiteral("Frank"), frank).ok());
+        QVERIFY(created.store->refreshMembers().ok());
+        for (const Member &m : created.store->members())
+            if (m.id == frank.memberId)
+                QVERIFY(created.store->approveMember(m.id, m.publicKey).ok());
+        QVERIFY(!created.store->rejectMember(frank.memberId).ok());
     }
 
     void sharedApprovalRejectsSwappedKey()

@@ -1,6 +1,6 @@
 # Fase 2 – personlig og felles database i SQL Server
 
-Status: **2a–2d-3 ferdige**, neste er 2e (e-postvarsler og avgang). Sist oppdatert 2026-12-13.
+Status: **2a–2e-1 ferdige**, neste er 2e-2 (e-postvarsler), utsatt. Sist oppdatert 2026-12-13.
 
 ## Krav
 
@@ -68,8 +68,8 @@ til den nye brukeren. Dette hindrer at noen med skrivetilgang til databasen smug
 
 **Avgang:** påloggingen stenges, ny databasenøkkel (`KeyGeneration + 1`) lages, alle oppføringer
 krypteres på nytt av en gjenværende brukers app, og nøkkelen pakkes inn til de aktive brukerne.
-Revisjonsloggen viser hvilke hemmeligheter personen faktisk hentet, slik at de fornyes først
-(med fornyelsesrutine og kontaktperson fra oppføringen).
+Revisjonsloggen viser hvilke hemmeligheter personen faktisk hentet. Det er til informasjon – at noen
+har sett et passord, betyr ikke at det må byttes; det vurderes fra sak til sak.
 
 ## Databaseskjema (utkast)
 
@@ -137,7 +137,8 @@ Leveres som SQL-skript til drift.
 | **2d-1** ✅ | Felles database ([`sql/shared.sql`](../sql/shared.sql)): `hv.Members`, `hv.AuditLog`, rollen `hvelv_user`. Hvert medlem har et X25519-nøkkelpar; den private nøkkelen lagres kryptert i den personlige databasen (tilkoblingslisten). Databasenøkkelen forsegles til hvert medlem (engangsnøkkel + BLAKE2b + XChaCha20-Poly1305, AD binder database/generasjon/medlem/nøkkel). Opprett / bli med under «Databaser…» → «Felles (SQL)»; «Medlemmer…» viser fingeravtrykk og godkjenning. | To nøkkelpar under samme Windows-pålogging deler oppføringer; byttet nøkkel og tukling oppdages (`tst_sql`, `tst_ui`). |
 | **2d-2** ✅ | Synk ([`sql/sync.sql`](../sql/sync.sql)): hver SQL-database sjekkes hvert 20. sekund (og på F5 / «Synkroniser nå») med `hv.ChangeToken`; ved endring hentes innholdet i en arbeidstråd og byttes inn. Eldre databaser får prosedyrene når eieren åpner dem. Konflikt oppdages både når redigeringen bygger på en eldre versjon enn den synk har hentet, og når databasen avviser lagringen (radversjon). Konfliktdialogen viser hvem/når og hvilke felt som er forskjellige: «Lagre min versjon», «Bruk deres» eller «Fortsett å redigere»; slettet → «Lagre som ny». | `syncPicksUpChanges`, `conflictThenSyncAndRetry`, `olderDatabaseGetsSyncProcedures` (`tst_sql`) og `sharedSyncAndConflicts` (`tst_ui`). |
 | **2d-3** ✅ | Revisjonslogg ([`sql/v2.sql`](../sql/v2.sql), [`sql/shared_v2.sql`](../sql/shared_v2.sql)). Skjema v2: URL, brukernavn og tagger i egne klartekstkolonner (AD `hvelv-entry-v2`), oppgradering av eksisterende rader ved åpning. Felles database: listen har bare metadata; hemmeligheter hentes med `hv.GetEntrySecret`, som logger «åpnet» på serveren i samme operasjon, når oppføringen åpnes, og beholdes til låsing. Appen logger i tillegg vist/kopiert/Auto-Type/endret/slettet. `hv.LogEvent` bruker påloggingen, ikke en id fra appen. «Logg…» for felles database og historikk per oppføring. Passordhelse utelater felles database; egen knapp «Sjekk fellesdatabasen» henter alt og logger én «helsesjekk». Eksport/kopi fra felles henter og logger. | Hemmeligheter kan ikke hentes uten loggføring (heller ikke via SSMS med `hvelv_user`); hendelser vises i loggen. |
-| **2e** | E-post via SQL Agent + Database Mail; avgang med nøkkelbytte og fornyelsesliste. | Påminnelse sendes; tidligere bruker kan ikke lese nye data. |
+| **2e-1** ✅ | Avgang ([`sql/v3.sql`](../sql/v3.sql), [`sql/shared_v3.sql`](../sql/shared_v3.sql)): «Fjern…» i medlemsdialogen fjerner medlemmet og bytter databasenøkkelen i én transaksjon (alt krypteres på nytt, nøkkelen pakkes inn til de gjenværende). Lagring med gammel nøkkelgenerasjon avvises (feil 50005). Medlemmer som venter, avvises uten nøkkelbytte. «Brukt av …» under «Tidligere medlemmer» viser hva medlemmet har brukt ifølge loggen – til informasjon; om noe skal byttes, vurderes fra sak til sak, og «fornyet» kan merkes. Alle godkjente medlemmer kan fjerne andre. | Tidligere medlem kan ikke lese nye data (`sharedRemoveMemberRotatesKey`, `sharedRemoveMember`). |
+| **2e-2** | E-post via SQL Agent + Database Mail. Utsatt til driftsplattform for felles database er avklart (lisens: Express har ikke SQL Agent/Database Mail). | Påminnelse sendes. |
 
 ## Testing
 

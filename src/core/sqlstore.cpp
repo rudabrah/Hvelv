@@ -100,7 +100,10 @@ QString cleanMessage(const QSqlError &e)
 Result sqlFailure(const QSqlError &e, const QString &context = {})
 {
     Result r;
-    r.error = e.nativeErrorCode().contains(QLatin1String("50001")) ? Error::Conflict : Error::Io;
+    const QString code = e.nativeErrorCode();
+    r.error = code.contains(QLatin1String("50001"))   ? Error::Conflict
+              : code.contains(QLatin1String("50005")) ? Error::NotApproved // nøkkelen er byttet
+                                                      : Error::Io;
     r.message = context.isEmpty() ? cleanMessage(e) : QStringLiteral("%1: %2").arg(context, cleanMessage(e));
     return r;
 }
@@ -449,14 +452,21 @@ Result writeAudit(const QSqlDatabase &db, const QString &memberId, const QString
 }
 
 // Skjema 1 -> 2: nye kolonner og prosedyrer, og URL/brukernavn/tagger flyttes ut av det krypterte
-// innholdet (nytt AD). Alt i én transaksjon. Krever eierrettigheter til databasen.
+// innholdet (nytt AD). Skjema 2 -> 3: kontroll av nøkkelgenerasjon og avgang. Alt i én transaksjon.
+// Krever eierrettigheter til databasen.
 Result upgradeSchema(const QSqlDatabase &conn, Meta &meta, const QByteArray &key, bool shared)
 {
     if (meta.schemaVersion >= SqlStore::SchemaVersion)
         return {};
-    QStringList batches = scriptBatches(QStringLiteral(":/sql/v2.sql"));
+    QStringList batches;
+    if (meta.schemaVersion < 2) {
+        batches += scriptBatches(QStringLiteral(":/sql/v2.sql"));
+        if (shared)
+            batches += scriptBatches(QStringLiteral(":/sql/shared_v2.sql"));
+    }
+    batches += scriptBatches(QStringLiteral(":/sql/v3.sql"));
     if (shared)
-        batches += scriptBatches(QStringLiteral(":/sql/shared_v2.sql"));
+        batches += scriptBatches(QStringLiteral(":/sql/shared_v3.sql"));
     if (batches.isEmpty())
         return {Error::Io, QStringLiteral("Fant ikke databaseskjemaet i programmet.")};
 
@@ -590,7 +600,8 @@ SqlStore::OpenResult SqlStore::create(const SqlLocation &location, const QByteAr
                                       const crypto::KdfParams &params)
 {
     return createDatabase(location, KindPersonal,
-                          {QStringLiteral(":/sql/v1.sql"), QStringLiteral(":/sql/sync.sql"), QStringLiteral(":/sql/v2.sql")},
+                          {QStringLiteral(":/sql/v1.sql"), QStringLiteral(":/sql/sync.sql"), QStringLiteral(":/sql/v2.sql"),
+                           QStringLiteral(":/sql/v3.sql")},
                           [&](QSqlDatabase &db, SqlStore &store) {
                               return writeKeyMeta(db, store.m_databaseId, store.m_key, masterPassword, params);
                           });
@@ -1130,7 +1141,8 @@ SqlStore::OpenResult SqlStore::createShared(const SqlLocation &location, const Q
     OpenResult out = createDatabase(
         location, KindShared,
         {QStringLiteral(":/sql/v1.sql"), QStringLiteral(":/sql/sync.sql"), QStringLiteral(":/sql/shared.sql"),
-         QStringLiteral(":/sql/v2.sql"), QStringLiteral(":/sql/shared_v2.sql")},
+         QStringLiteral(":/sql/v2.sql"), QStringLiteral(":/sql/shared_v2.sql"), QStringLiteral(":/sql/v3.sql"),
+         QStringLiteral(":/sql/shared_v3.sql")},
         [&](QSqlDatabase &db, SqlStore &store) -> Result {
             // Første medlem: registreres og godkjennes av seg selv i samme transaksjon.
             QSqlQuery reg(db);
@@ -1455,7 +1467,14 @@ SqlStore::SecretFetch SqlStore::fetchSecrets(const QString &entryId, const QStri
         f.result = connectFailure(conn, m_location);
         return f;
     }
-    QSqlQuery q(conn.db());
+    return fetchSecretsWith(conn.db(), entryId, action, detail);
+}
+
+SqlStore::SecretFetch SqlStore::fetchSecretsWith(const QSqlDatabase &db, const QString &entryId, const QString &action,
+                                                 const QString &detail) const
+{
+    SecretFetch f;
+    QSqlQuery q(db);
     if (Result r = run(q, QStringLiteral("EXEC hv.GetEntrySecrets @MemberId = ?, @Action = ?, @EntryId = ?, @Detail = ?"),
                        {m_memberId, action, nullText(entryId), nullText(detail.left(200))});
         !r.ok()) {
@@ -1562,6 +1581,226 @@ QList<SqlStore::AuditRow> SqlStore::auditLog(const QString &entryId, int limit, 
     }
     if (error)
         *error = r;
+    return out;
+}
+
+// ---- Avgang ----------------------------------------------------------------------------------
+
+SqlStore::Rotation SqlStore::removeMemberAndRotate(const QString &memberId) const
+{
+    Rotation out;
+    if (!isShared()) {
+        out.result = {Error::UnsupportedVersion, QStringLiteral("Bare felles databaser har medlemmer.")};
+        return out;
+    }
+    if (memberId == m_memberId) {
+        out.result = {Error::Conflict, QStringLiteral("Du kan ikke fjerne deg selv.")};
+        return out;
+    }
+    Connection conn(m_location.odbcConnectionString());
+    if (!conn.isOpen()) {
+        out.result = connectFailure(conn, m_location);
+        return out;
+    }
+    QSqlDatabase db = conn.db();
+    if (!db.transaction()) {
+        out.result = sqlFailure(db.lastError());
+        return out;
+    }
+    const auto fail = [&](const Result &r) {
+        db.rollback();
+        out.result = r;
+        return out;
+    };
+
+    // Lås og sjekk at nøkkelen ikke er byttet av noen andre i mellomtiden.
+    {
+        QSqlQuery q(db);
+        if (Result r = run(q, QStringLiteral("EXEC hv.BeginKeyRotation @MemberId = ?, @KeyGeneration = ?"),
+                           {m_memberId, m_keyGeneration});
+            !r.ok())
+            return fail(r);
+    }
+    QList<MemberRow> rows;
+    if (Result r = readMembers(db, rows); !r.ok())
+        return fail(r);
+    const MemberRow *target = nullptr;
+    for (const auto &row : std::as_const(rows))
+        if (row.member.id == memberId)
+            target = &row;
+    if (!target || !target->member.active)
+        return fail({Error::Conflict, QStringLiteral("Medlemmet er allerede fjernet.")});
+    if (!target->member.approved)
+        return fail({Error::Conflict, QStringLiteral("Medlemmet venter på godkjenning og kan avvises uten nøkkelbytte.")});
+
+    // Les alt med den gamle nøkkelen (logges som «nøkkelbytte»). Det som ikke kan leses, ville gått tapt.
+    SecretFetch all = fetchSecretsWith(db, {}, QStringLiteral("nøkkelbytte"), memberId);
+    if (!all.result.ok())
+        return fail(all.result);
+    Meta meta;
+    if (Result r = readMeta(db, meta); !r.ok())
+        return fail(r);
+    VaultData rest;
+    QHash<QString, QByteArray> entryVers, contactVers;
+    QStringList rejected = all.rejected;
+    if (Result r = loadContent(db, meta.settings, rest, entryVers, contactVers, rejected); !r.ok())
+        return fail(r);
+    if (!rejected.isEmpty())
+        return fail({Error::Corrupt,
+                     QStringLiteral("%1 kan ikke leses (endret utenom Hvelv) og ville gått tapt ved nøkkelbyttet: %2. "
+                                    "Slett dem først.")
+                         .arg(rejected.size() == 1 ? QStringLiteral("1 oppføring")
+                                                   : QStringLiteral("%1 oppføringer").arg(rejected.size()),
+                              rejected.join(QStringLiteral(", ")))});
+
+    {
+        QSqlQuery q(db);
+        if (Result r = run(q, QStringLiteral("EXEC hv.RemoveMember @MemberId = ?, @RemoverMemberId = ?"), {memberId, m_memberId});
+            !r.ok())
+            return fail(r);
+    }
+
+    const QByteArray key = crypto::randomBytes(crypto::KeySize);
+    const int gen = m_keyGeneration + 1;
+    for (const Entry &e : std::as_const(all.entries)) {
+        QSqlQuery q(db);
+        if (Result r = run(q, QStringLiteral("EXEC hv.RekeyEntry @EntryId = ?, @KeyGeneration = ?, @Payload = ?"),
+                           {e.id, gen, pack(crypto::seal(key, entryAd(m_databaseId, gen, e), compact(entrySecretPart(e))))});
+            !r.ok())
+            return fail(r);
+        for (const Attachment &a : e.attachments) {
+            QSqlQuery qa(db);
+            if (Result r = run(qa, QStringLiteral("EXEC hv.RekeyAttachment @AttachmentId = ?, @KeyGeneration = ?, @Payload = ?"),
+                               {a.id, gen, pack(crypto::seal(key, attachmentAd(m_databaseId, gen, a.id, e.id), compact(a.toJson(true))))});
+                !r.ok())
+                return fail(r);
+        }
+    }
+    for (const Contact &c : std::as_const(rest.contacts)) {
+        QSqlQuery q(db);
+        if (Result r = run(q, QStringLiteral("EXEC hv.RekeyContact @ContactId = ?, @KeyGeneration = ?, @Payload = ?"),
+                           {c.id, gen, pack(crypto::seal(key, contactAd(m_databaseId, gen, c), compact({{"notes", c.notes}})))});
+            !r.ok())
+            return fail(r);
+    }
+    if (!meta.settings.isEmpty()) {
+        const QByteArray payload = pack(crypto::seal(key, settingsAd(m_databaseId, gen), compact(rest.settings)));
+        if (Result r = setMeta(db, QStringLiteral("Settings"), QString::fromLatin1(payload.toBase64())); !r.ok())
+            return fail(r);
+    }
+    for (const auto &row : std::as_const(rows)) {
+        if (row.member.id == memberId || !row.member.active || !row.member.approved)
+            continue; // fjernet, eller venter (godkjennes senere med den nye nøkkelen)
+        QSqlQuery q(db);
+        const QByteArray wrapped =
+            crypto::sealTo(row.member.publicKey, memberKeyAd(m_databaseId, gen, row.member.id, row.member.publicKey), key);
+        if (Result r = run(q, QStringLiteral("EXEC hv.SetMemberKey @MemberId = ?, @WrappedKey = ?, @KeyGeneration = ?, @Attestation = ?"),
+                           {row.member.id, wrapped, gen,
+                            memberAttestation(key, m_databaseId, row.member.id, row.member.login, row.member.publicKey)});
+            !r.ok())
+            return fail(r);
+    }
+    {
+        QSqlQuery q(db);
+        if (Result r = run(q, QStringLiteral("EXEC hv.FinishKeyRotation @MemberId = ?, @KeyGeneration = ?, @Detail = ?"),
+                           {m_memberId, gen, memberId});
+            !r.ok())
+            return fail(r);
+    }
+    if (!db.commit())
+        return fail(sqlFailure(db.lastError()));
+    out.key = key;
+    out.keyGeneration = gen;
+    return out;
+}
+
+void SqlStore::adoptRotation(Rotation &&rotation)
+{
+    if (!rotation.result.ok() || rotation.key.size() != crypto::KeySize)
+        return;
+    crypto::wipe(m_key);
+    m_key = rotation.key;
+    crypto::wipe(rotation.key);
+    m_keyGeneration = rotation.keyGeneration;
+    // Alle rader har ny radversjon og nytt chiffer: hent alt på nytt ved neste synk.
+    m_secretsLoaded.clear();
+    m_token.clear();
+    ++m_applyCount;
+}
+
+VaultStore::Result SqlStore::rejectMember(const QString &memberId)
+{
+    if (!isShared())
+        return {Error::UnsupportedVersion, QStringLiteral("Bare felles databaser har medlemmer.")};
+    Connection conn(m_location.odbcConnectionString());
+    if (!conn.isOpen())
+        return connectFailure(conn, m_location);
+    QSqlQuery q(conn.db());
+    if (Result r = run(q, QStringLiteral("EXEC hv.RemoveMember @MemberId = ?, @RemoverMemberId = ?"), {memberId, m_memberId});
+        !r.ok())
+        return r;
+    q.finish();
+    return refreshMembers();
+}
+
+QList<SqlStore::AccessItem> SqlStore::memberAccess(const QString &memberId, Result *error) const
+{
+    QList<AccessItem> out;
+    Result r;
+    QHash<QString, AccessItem> byEntry;
+    QHash<QString, QDateTime> renewedAt;
+    QDateTime bulkAt;
+    QStringList bulkActions;
+    if (!isShared()) {
+        r = {Error::UnsupportedVersion, QStringLiteral("Bare felles databaser har revisjonslogg.")};
+    } else {
+        Connection conn(m_location.odbcConnectionString());
+        if (!conn.isOpen()) {
+            r = connectFailure(conn, m_location);
+        } else {
+            QSqlQuery q(conn.db());
+            r = run(q, QStringLiteral("EXEC hv.ListMemberAccess @MemberId = ?"), {memberId});
+            while (r.ok() && q.next()) {
+                const QString entryId = q.value(0).toString();
+                const QString action = q.value(1).toString();
+                const QDateTime at = utc(q.value(2));
+                if (action == QLatin1String("fornyet")) {
+                    if (!renewedAt.contains(entryId) || renewedAt.value(entryId) < at)
+                        renewedAt.insert(entryId, at);
+                } else if (entryId.isEmpty()) {
+                    if (!bulkAt.isValid() || bulkAt < at)
+                        bulkAt = at;
+                    if (!bulkActions.contains(action))
+                        bulkActions << action;
+                } else {
+                    AccessItem &item = byEntry[entryId];
+                    item.entryId = entryId;
+                    if (!item.lastAccess.isValid() || item.lastAccess < at)
+                        item.lastAccess = at;
+                    if (!item.actions.contains(action))
+                        item.actions << action;
+                }
+            }
+        }
+    }
+    if (error)
+        *error = r;
+    if (!r.ok())
+        return out;
+    for (const Entry &e : m_data.entries) {
+        const bool direct = byEntry.contains(e.id);
+        if (!direct && !bulkAt.isValid())
+            continue;
+        AccessItem item = direct ? byEntry.value(e.id) : AccessItem{e.id, {}, {}, true, false};
+        if (bulkAt.isValid() && (!item.lastAccess.isValid() || item.lastAccess < bulkAt)) {
+            item.lastAccess = bulkAt;
+            for (const auto &a : std::as_const(bulkActions))
+                if (!item.actions.contains(a))
+                    item.actions << a;
+        }
+        item.renewed = renewedAt.contains(e.id) && renewedAt.value(e.id) >= item.lastAccess;
+        out << item;
+    }
     return out;
 }
 

@@ -946,6 +946,95 @@ private slots:
         QCOMPARE(m_vault->entry(recreated).value("notes").toString(), QStringLiteral("viktig"));
     }
 
+    // Avgang via appen: et medlem fjernes, nøkkelen byttes, og fornyelseslisten viser det medlemmet brukte.
+    void sharedRemoveMember()
+    {
+        const QString server = qEnvironmentVariable("HVELV_SQL_SERVER");
+        if (server.isEmpty())
+            QSKIP("Sett HVELV_SQL_SERVER (f.eks. localhost) for å teste avgang.");
+        const QString db = QStringLiteral("HvelvTest_avgang_") + QUuid::createUuid().toString(QUuid::Id128).left(8);
+        const auto cleanup = qScopeGuard([&] { dropTestDatabases(server, {db}); });
+        const SqlLocation loc{server, db};
+
+        QSignalSpy finished(m_vault, &VaultController::connectionFinished);
+        m_vault->addSharedConnection(QStringLiteral("Avgang"), server, db, QStringLiteral("Anne"), true);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 30000);
+        QVERIFY2(finished.first().at(0).toBool(), qPrintable(finished.first().at(1).toString()));
+        const QString key = m_vault->sources().last().toMap().value("key").toString();
+        const auto removeAfter = qScopeGuard([&] { m_vault->removeConnection(key); });
+
+        QVariantMap n = m_vault->newEntry(-1, key);
+        n["title"] = QStringLiteral("Leverandørportal");
+        n["password"] = QStringLiteral("før-avgang");
+        const QString id = m_vault->saveEntry(n);
+        QVERIFY2(!id.isEmpty(), qPrintable(m_vault->errorMessage()));
+        QVariantMap other = m_vault->newEntry(-1, key);
+        other["title"] = QStringLiteral("Ikke brukt av Bjørn");
+        QVERIFY(!m_vault->saveEntry(other).isEmpty());
+
+        SharedIdentity bjorn;
+        QVERIFY(SqlStore::registerMember(loc, QStringLiteral("Bjørn"), bjorn).ok());
+        m_vault->refreshMembers(key);
+        const QVariantMap waiting = m_vault->members(key).at(1).toMap();
+        QVERIFY(m_vault->approveMember(key, waiting.value("id").toString(), waiting.value("fingerprint").toString()));
+        {
+            auto bj = SqlStore::openShared(loc, bjorn);
+            QVERIFY(bj.result.ok());
+            bj.store->adoptSecrets(bj.store->fetchSecrets(id.mid(key.size() + 1), QStringLiteral("åpnet")));
+            QVERIFY(bj.store->logEvent(QStringLiteral("kopiert"), id.mid(key.size() + 1), QStringLiteral("passord")).ok());
+        }
+
+        QObject *page = findByName(m_window, "vaultPage");
+        QMetaObject::invokeMethod(page, "openDialog", Q_ARG(QVariant, QVariant(QStringLiteral("databases"))));
+        QObject *membersDialog = findByName(m_window, "membersDialog");
+        QMetaObject::invokeMethod(membersDialog, "openFor", Q_ARG(QVariant, key), Q_ARG(QVariant, QStringLiteral("Avgang")));
+        QTRY_VERIFY(membersDialog->property("opened").toBool());
+        snap(QStringLiteral("ui-36-members-remove"));
+
+        QSignalSpy removed(m_vault, &VaultController::memberRemoved);
+        m_vault->removeMember(key, bjorn.memberId);
+        QTRY_COMPARE_WITH_TIMEOUT(removed.size(), 1, 30000);
+        QVERIFY2(removed.first().at(2).toBool(), qPrintable(removed.first().at(3).toString()));
+        QVERIFY(!m_vault->isBusy());
+
+        // Bjørn er tidligere medlem og kommer ikke inn.
+        bool bjornActive = true;
+        for (const auto &v : m_vault->members(key))
+            if (v.toMap().value("id").toString() == bjorn.memberId)
+                bjornActive = v.toMap().value("active").toBool();
+        QVERIFY(!bjornActive);
+        QVERIFY(!SqlStore::openShared(loc, bjorn).result.ok());
+
+        // Appen leser og lagrer som før med den nye nøkkelen.
+        QVERIFY(loadSecrets(id));
+        QCOMPARE(m_vault->entry(id).value("password").toString(), QStringLiteral("før-avgang"));
+        QVariantMap renewedEntry = m_vault->entry(id);
+        renewedEntry["password"] = QStringLiteral("etter-avgang");
+        QCOMPARE(m_vault->saveEntry(renewedEntry), id);
+
+        // Fornyelseslisten: bare det Bjørn brukte.
+        QVariantList list = m_vault->renewalList(key, bjorn.memberId);
+        QCOMPARE(list.size(), 1);
+        QCOMPARE(list.first().toMap().value("entryId").toString(), id);
+        QVERIFY(list.first().toMap().value("actions").toString().contains(QStringLiteral("kopiert")));
+        QVERIFY(!list.first().toMap().value("renewed").toBool());
+        QObject *renewal = findByName(m_window, "renewalDialog");
+        QVERIFY(renewal);
+        QMetaObject::invokeMethod(renewal, "openFor", Q_ARG(QVariant, key), Q_ARG(QVariant, bjorn.memberId),
+                                  Q_ARG(QVariant, QStringLiteral("Bjørn")));
+        QTRY_VERIFY(renewal->property("opened").toBool());
+        snap(QStringLiteral("ui-37-renewal"));
+        QVERIFY(m_vault->markRenewed(key, id, bjorn.memberId));
+        QVERIFY(m_vault->renewalList(key, bjorn.memberId).first().toMap().value("renewed").toBool());
+
+        // «Vis» lukker dialogene og velger oppføringen.
+        m_vault->showEntry(id);
+        QTRY_VERIFY(!renewal->property("visible").toBool());
+        QTRY_VERIFY(!membersDialog->property("visible").toBool());
+        QCOMPARE(page->property("selectedId").toString(), id);
+        page->setProperty("selectedId", QString());
+    }
+
     // Kopier filhvelvet til SQL Server, åpne det derfra, lagre, og opprett en ny tom database.
     void sqlServerFlow()
     {

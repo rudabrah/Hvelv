@@ -608,9 +608,8 @@ QVariantList VaultController::members(const QString &key)
     if (!store || !store->isShared())
         return out;
     for (const Member &m : store->members()) {
-        if (!m.active)
-            continue;
         out << QVariantMap{
+            {QStringLiteral("active"), m.active},
             {QStringLiteral("id"), m.id},
             {QStringLiteral("displayName"), m.displayName},
             {QStringLiteral("login"), m.login},

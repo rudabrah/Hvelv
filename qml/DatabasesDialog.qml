@@ -37,6 +37,7 @@ AppDialog {
 
     Connections {
         target: Vault
+        function onShowEntryRequested(id) { dialog.close() }
         function onConnectionFinished(ok, msg) {
             dialog.message = msg
             dialog.messageOk = ok
