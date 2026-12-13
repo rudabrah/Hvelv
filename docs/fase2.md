@@ -1,6 +1,6 @@
 # Fase 2 – personlig og felles database i SQL Server
 
-Status: **2a, 2b, 2c, 2d-1 og 2d-2 ferdige**, neste er 2d-3 (revisjonslogg). Sist oppdatert 2026-12-09.
+Status: **2a, 2b, 2c, 2d-1 og 2d-2 ferdige**, neste er 2d-3 (revisjonslogg). Sist oppdatert 2026-12-13.
 
 ## Krav
 
@@ -41,9 +41,10 @@ Internt erstattes «ett hvelv» av en **lagringsabstraksjon** (`VaultStore`) med
 
 | Klartekst (synlig i SSMS) | Kryptert i appen (XChaCha20-Poly1305) |
 |---|---|
-| id, type, tittel, kunde, system, miljø, intern ansvarlig, utløpsdato, varslingsvalg og -mottakere, kontaktpersoner (navn, firma, rolle, e-post, telefon), endret av/når | brukernavn, passord, TOTP-hemmelighet, URL*, notater, egne felt, passordhistorikk, fornyelsesrutine, vedlegg (inkl. filnavn), kontaktnotater |
+| id, type, tittel, kunde, system, miljø, intern ansvarlig, utløpsdato, varslingsvalg og -mottakere, kontaktpersoner (navn, firma, rolle, e-post, telefon), endret av/når, **URL, brukernavn og tagger** (fra 2d-3)* | passord, TOTP-hemmelighet, notater, egne felt, passordhistorikk, fornyelsesrutine, vedlegg (inkl. filnavn), kontaktnotater |
 
-\* Se åpent spørsmål 1.
+\* Besvart spørsmål 1 (2026-12-13). Gjelder alle SQL-databaser, siden de har samme skjema; eksisterende
+databaser oppgraderes når de åpnes. Filhvelv (`.hvelv`) er uendret.
 
 **Metadata er bundet til det krypterte innholdet.** De autentiserte dataene (AD) for en oppføring er
 `"hvelv-entry-v1" | EntryId | KeyGeneration | kanonisk JSON av klartekstkolonnene`. Endres tittel,
@@ -135,7 +136,7 @@ Leveres som SQL-skript til drift.
 | **2c** ✅ | Flere tilkoblinger («Databaser…»): passord lagret kryptert i den personlige databasen og automatisk opplåsing, filter på database + merke på hver rad, søk på tvers, «Lagre i …», flytt/kopier (kontakter følger med). | Personlig fil/SQL og en annen database åpne samtidig. |
 | **2d-1** ✅ | Felles database ([`sql/shared.sql`](../sql/shared.sql)): `hv.Members`, `hv.AuditLog`, rollen `hvelv_user`. Hvert medlem har et X25519-nøkkelpar; den private nøkkelen lagres kryptert i den personlige databasen (tilkoblingslisten). Databasenøkkelen forsegles til hvert medlem (engangsnøkkel + BLAKE2b + XChaCha20-Poly1305, AD binder database/generasjon/medlem/nøkkel). Opprett / bli med under «Databaser…» → «Felles (SQL)»; «Medlemmer…» viser fingeravtrykk og godkjenning. | To nøkkelpar under samme Windows-pålogging deler oppføringer; byttet nøkkel og tukling oppdages (`tst_sql`, `tst_ui`). |
 | **2d-2** ✅ | Synk ([`sql/sync.sql`](../sql/sync.sql)): hver SQL-database sjekkes hvert 20. sekund (og på F5 / «Synkroniser nå») med `hv.ChangeToken`; ved endring hentes innholdet i en arbeidstråd og byttes inn. Eldre databaser får prosedyrene når eieren åpner dem. Konflikt oppdages både når redigeringen bygger på en eldre versjon enn den synk har hentet, og når databasen avviser lagringen (radversjon). Konfliktdialogen viser hvem/når og hvilke felt som er forskjellige: «Lagre min versjon», «Bruk deres» eller «Fortsett å redigere»; slettet → «Lagre som ny». | `syncPicksUpChanges`, `conflictThenSyncAndRetry`, `olderDatabaseGetsSyncProcedures` (`tst_sql`) og `sharedSyncAndConflicts` (`tst_ui`). |
-| **2d-3** | Revisjonslogg: appen logger vist/kopiert/Auto-Type/endret, og en loggvisning. | Hendelser vises i loggen. |
+| **2d-3** | Revisjonslogg. Skjema v2: URL, brukernavn og tagger i egne klartekstkolonner (AD `hvelv-entry-v2`), oppgradering av eksisterende rader ved åpning. Felles database: listen har bare metadata; hemmeligheter hentes med `hv.GetEntrySecret`, som logger «åpnet» på serveren i samme operasjon, når oppføringen åpnes, og beholdes til låsing. Appen logger i tillegg vist/kopiert/Auto-Type/endret/slettet. `hv.LogEvent` bruker påloggingen, ikke en id fra appen. «Logg…» for felles database og historikk per oppføring. Passordhelse utelater felles database; egen knapp «Sjekk fellesdatabasen» henter alt og logger én «helsesjekk». Eksport/kopi fra felles henter og logger. | Hemmeligheter kan ikke hentes uten loggføring (heller ikke via SSMS med `hvelv_user`); hendelser vises i loggen. |
 | **2e** | E-post via SQL Agent + Database Mail; avgang med nøkkelbytte og fornyelsesliste. | Påminnelse sendes; tidligere bruker kan ikke lese nye data. |
 
 ## Testing
@@ -153,6 +154,9 @@ Leveres som SQL-skript til drift.
    må matche vindu på klartekst-metadata – derfor foreslås **URL i klartekst** – og det blir ingen
    full lesing uten nett. Alternativet er å hente alt ved synk (rask, frakoblet), men da viser
    loggen bare at noen synket, ikke hva de så. **Anbefaling:** hente ved behov + URL i klartekst.
+   *Besvart (2026-12-13):* hente ved behov, og URL, brukernavn og tagger i klartekst. Hentingen
+   logges når oppføringen åpnes. Passordhelse for felles database skjer bare med en egen knapp.
+   Uten nett er bare hemmeligheter som allerede er hentet i økten tilgjengelige.
 2. **Hvem kan godkjenne nye brukere og bytte nøkkel?** Alle aktive brukere (enklest, i tråd med
    «alle ser alt») eller en egen admin-rolle.
    *Foreløpig (2026-10-06):* admin oppretter påloggingen (se 3), men innpakningen av databasenøkkelen
