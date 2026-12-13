@@ -1,6 +1,6 @@
 # Fase 2 – personlig og felles database i SQL Server
 
-Status: **2a, 2b og 2c ferdige**, neste er 2d. Sist oppdatert 2026-10-05.
+Status: **2a, 2b, 2c, 2d-1 og 2d-2 ferdige**, neste er 2d-3 (revisjonslogg). Sist oppdatert 2026-12-09.
 
 ## Krav
 
@@ -119,6 +119,13 @@ kunde, dato og en `hvelv://`-lenke. LocalDB/Express har ikke SQL Agent, så e-po
 oppføringer legges som en anonym rad i felles `ReminderQueue` (bare dato, mottaker og generell tekst).
 Leveres som SQL-skript til drift.
 
+## Beslutninger for 2d (2026-12-09)
+
+- Alle hemmeligheter hentes ved åpning (som før). Revisjonsloggen registrerer hendelser appen melder (åpnet, vist, kopiert, Auto-Type, endret, godkjent).
+- Alle aktive, godkjente medlemmer kan godkjenne nye – etter å ha sammenlignet fingeravtrykket utenom Hvelv.
+- Windows-pålogging nå; SQL-pålogging kan komme senere.
+- Medlemmer identifiseres med nøkkelpar, ikke Windows-pålogging (`SUSER_SNAME()` lagres i tillegg). Én pålogging kan dermed ha flere medlemskap, noe som gjør det mulig å teste to brukere alene.
+
 ## Rekkefølge
 
 | Steg | Innhold | Ferdig når |
@@ -126,7 +133,9 @@ Leveres som SQL-skript til drift.
 | **2a** ✅ | `VaultStore`-abstraksjon (`src/core/vaultstore.h`); dagens filhvelv blir `FileStore`. Kontrolleren lagrer via `ChangeSet` (alt eller ingenting). | Ingen synlig endring, alle tester grønne. |
 | **2b** ✅ | Skjema + prosedyrer ([`sql/v1.sql`](../sql/v1.sql)), `SqlStore` (`src/core/sqlstore.h`), personlig database i SQL Server («SQL Server…» på opplåsingssiden), kopi fra `.hvelv` via «Eksporter». URL er foreløpig kryptert (åpent spørsmål 1). | Kan opprette, låse opp og bruke personlig database i SQL Server; tester mot lokal instans. |
 | **2c** ✅ | Flere tilkoblinger («Databaser…»): passord lagret kryptert i den personlige databasen og automatisk opplåsing, filter på database + merke på hver rad, søk på tvers, «Lagre i …», flytt/kopier (kontakter følger med). | Personlig fil/SQL og en annen database åpne samtidig. |
-| **2d** | Felles database: registrering, godkjenning med fingeravtrykk, nøkkelinnpakning, `hvelv_user`-rollen, revisjonslogg, konflikthåndtering, synk. | To testbrukere deler oppføringer; konflikt og tukling oppdages. |
+| **2d-1** ✅ | Felles database ([`sql/shared.sql`](../sql/shared.sql)): `hv.Members`, `hv.AuditLog`, rollen `hvelv_user`. Hvert medlem har et X25519-nøkkelpar; den private nøkkelen lagres kryptert i den personlige databasen (tilkoblingslisten). Databasenøkkelen forsegles til hvert medlem (engangsnøkkel + BLAKE2b + XChaCha20-Poly1305, AD binder database/generasjon/medlem/nøkkel). Opprett / bli med under «Databaser…» → «Felles (SQL)»; «Medlemmer…» viser fingeravtrykk og godkjenning. | To nøkkelpar under samme Windows-pålogging deler oppføringer; byttet nøkkel og tukling oppdages (`tst_sql`, `tst_ui`). |
+| **2d-2** ✅ | Synk ([`sql/sync.sql`](../sql/sync.sql)): hver SQL-database sjekkes hvert 20. sekund (og på F5 / «Synkroniser nå») med `hv.ChangeToken`; ved endring hentes innholdet i en arbeidstråd og byttes inn. Eldre databaser får prosedyrene når eieren åpner dem. Konflikt oppdages både når redigeringen bygger på en eldre versjon enn den synk har hentet, og når databasen avviser lagringen (radversjon). Konfliktdialogen viser hvem/når og hvilke felt som er forskjellige: «Lagre min versjon», «Bruk deres» eller «Fortsett å redigere»; slettet → «Lagre som ny». | `syncPicksUpChanges`, `conflictThenSyncAndRetry`, `olderDatabaseGetsSyncProcedures` (`tst_sql`) og `sharedSyncAndConflicts` (`tst_ui`). |
+| **2d-3** | Revisjonslogg: appen logger vist/kopiert/Auto-Type/endret, og en loggvisning. | Hendelser vises i loggen. |
 | **2e** | E-post via SQL Agent + Database Mail; avgang med nøkkelbytte og fornyelsesliste. | Påminnelse sendes; tidligere bruker kan ikke lese nye data. |
 
 ## Testing
@@ -146,10 +155,22 @@ Leveres som SQL-skript til drift.
    loggen bare at noen synket, ikke hva de så. **Anbefaling:** hente ved behov + URL i klartekst.
 2. **Hvem kan godkjenne nye brukere og bytte nøkkel?** Alle aktive brukere (enklest, i tråd med
    «alle ser alt») eller en egen admin-rolle.
+   *Foreløpig (2026-10-06):* admin oppretter påloggingen (se 3), men innpakningen av databasenøkkelen
+   må fortsatt gjøres av en eksisterende Hvelv-bruker etter sjekk av fingeravtrykket. Forslag: alle
+   aktive brukere kan godkjenne.
 3. **Pålogging til felles database:** Windows-autentisering eller SQL-pålogginger.
+   *Foreløpig (2026-10-06, må avklares med bedriften):* den samme brukeren som admin oppretter for
+   pålogging til serverne, brukes også mot felles database. Admin oppretter den og legger den i
+   `hvelv_user`; avgang = kontoen deaktiveres. Den personlige databasen oppretter brukeren selv.
+   Gjenstår: er det en domenekonto, og er det den samme kontoen man logger på PC-en med? Ja → Windows-
+   autentisering. Egen konto (f.eks. `adm-…`) eller SQL-pålogging → brukernavn/passord lagres
+   kryptert i den personlige databasen, som for andre tilkoblinger i 2c.
 4. **Driftssted og utgave** for felles database.
 5. **LocalDB for kolleger:** må installeres på hver maskin (gratis, `SqlLocalDB.msi`). Skal appen
    lede brukeren gjennom det, eller skal IT rulle det ut?
+   *Besvart (2026-10-06):* trengs ikke. Alle kolleger har SQL Server installert lokalt (samme
+   oppsett). Velkomstsiden ved første oppstart finner lokale instanser i registeret og oppretter
+   `HvelvPersonlig` der. Installeren tar bare med ODBC-driveren.
 
 ## Utviklingsmiljø (sjekket 2026-10-04)
 

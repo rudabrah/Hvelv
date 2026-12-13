@@ -3,6 +3,7 @@
 // skjermbilder av hvert steg.
 
 #include "certificateinfo.h"
+#include "crypto.h"
 #include "entryfiltermodel.h"
 #include "qrscanner.h"
 #include "sqlstore.h"
@@ -11,12 +12,16 @@
 
 #include <QClipboard>
 #include <QDir>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QMimeData>
 #include <QQmlApplicationEngine>
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QSGRendererInterface>
 #include <QScopeGuard>
+#include <QSettings>
+#include <QStandardPaths>
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QTemporaryDir>
@@ -359,7 +364,7 @@ private slots:
         QVariantMap e = m_vault->entry(m_soonId);
         e["password"] = QStringLiteral("NyttPassord1");
         e["passwordHistory"] = QVariantList{}; // forsøk på å slette historikk ignoreres
-        QCOMPARE(m_vault->saveEntry(e), m_soonId);
+        QVERIFY2(m_vault->saveEntry(e) == m_soonId, qPrintable(m_vault->errorMessage()));
         const QVariantList history = m_vault->entry(m_soonId).value("passwordHistory").toList();
         QCOMPARE(history.size(), 1);
         QCOMPARE(history.first().toMap().value("password").toString(), QStringLiteral("S3cret!"));
@@ -432,7 +437,7 @@ private slots:
         QVERIFY(preview.value("ok").toBool());
         QCOMPARE(preview.value("count").toInt(), 2);
         const QVariantMap stats = m_vault->commitImport(true, QStringLiteral("Importkunde"), QStringLiteral("importtest"));
-        QVERIFY(stats.value("ok").toBool());
+        QVERIFY2(stats.value("ok").toBool(), qPrintable(m_vault->errorMessage()));
         QCOMPARE(stats.value("added").toInt(), 2);
         QCOMPARE(m_vault->totalCount(), before + 2);
         QVERIFY(m_vault->customers().contains(QStringLiteral("Importkunde")));
@@ -686,6 +691,205 @@ private slots:
         QCOMPARE(m_vault->sources().size(), 1);
     }
 
+    // Felles database via appen: opprett, et nytt medlem registrerer seg, godkjenning med
+    // fingeravtrykk, og automatisk åpning med nøkkelparet etter låsing.
+    void sharedDatabaseFlow()
+    {
+        const QString server = qEnvironmentVariable("HVELV_SQL_SERVER");
+        if (server.isEmpty())
+            QSKIP("Sett HVELV_SQL_SERVER (f.eks. localhost) for å teste felles database.");
+        const QString db = QStringLiteral("HvelvTest_shared_") + QUuid::createUuid().toString(QUuid::Id128).left(8);
+        const auto cleanup = qScopeGuard([&] { dropTestDatabases(server, {db}); });
+        QVERIFY(m_vault->isUnlocked());
+        const int before = m_vault->sources().size();
+
+        QSignalSpy finished(m_vault, &VaultController::connectionFinished);
+        m_vault->addSharedConnection(QStringLiteral("Team"), server, db, QStringLiteral("Anne"), true);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 30000);
+        QVERIFY2(finished.first().at(0).toBool(), qPrintable(finished.first().at(1).toString()));
+        QVariantMap team = m_vault->sources().last().toMap();
+        const QString key = team.value("key").toString();
+        QVERIFY(team.value("shared").toBool());
+        QVERIFY(team.value("open").toBool());
+        QCOMPARE(m_vault->members(key).size(), 1);
+        QVERIFY(m_vault->members(key).first().toMap().value("isMe").toBool());
+
+        // Lagre i den felles databasen.
+        QVariantMap n = m_vault->newEntry(-1, key);
+        n["title"] = QStringLiteral("Team-konto");
+        n["password"] = QStringLiteral("team-hemmelighet");
+        const QString id = m_vault->saveEntry(n);
+        QVERIFY2(id.startsWith(key + ':'), qPrintable(m_vault->errorMessage()));
+
+        // Den private nøkkelen ligger i hoveddatabasens innstillinger (kryptert), ikke i SQL.
+        const auto mainFile = VaultFile::open(m_vault->vaultPath(), "pw");
+        QCOMPARE(mainFile.status, VaultFile::Status::Ok);
+        const QJsonArray conns = mainFile.data.settings.value("connections").toArray();
+        QJsonObject conn;
+        for (const auto &v : conns)
+            if (v.toObject().value("id").toString() == key)
+                conn = v.toObject();
+        QCOMPARE(conn.value("kind").toString(), QStringLiteral("shared"));
+        QVERIFY(!conn.contains("password"));
+        QCOMPARE(QByteArray::fromBase64(conn.value("secretKey").toString().toLatin1()).size(), 32);
+
+        // Et nytt medlem (eget nøkkelpar) registrerer seg utenfor denne appen.
+        SharedIdentity bjorn;
+        const SqlLocation loc{server, db};
+        QVERIFY(SqlStore::registerMember(loc, QStringLiteral("Bjørn"), bjorn).ok());
+        m_vault->refreshMembers(key);
+        const QVariantList members = m_vault->members(key);
+        QCOMPARE(members.size(), 2);
+        const QVariantMap waiting = members.at(1).toMap();
+        QVERIFY(!waiting.value("approved").toBool());
+        QCOMPARE(waiting.value("fingerprint").toString(), crypto::fingerprint(bjorn.publicKey));
+
+        QObject *page = findByName(m_window, "vaultPage");
+        QMetaObject::invokeMethod(page, "openDialog", Q_ARG(QVariant, QVariant(QStringLiteral("databases"))));
+        QObject *dbDialog = findByName(m_window, "databasesDialog");
+        QTRY_VERIFY(dbDialog->property("opened").toBool());
+        QObject *membersDialog = findByName(m_window, "membersDialog");
+        QVERIFY(membersDialog);
+        QMetaObject::invokeMethod(membersDialog, "openFor", Q_ARG(QVariant, key), Q_ARG(QVariant, QStringLiteral("Team")));
+        QTRY_VERIFY(membersDialog->property("opened").toBool());
+        snap(QStringLiteral("ui-32-members"));
+
+        // Feil fingeravtrykk godkjennes ikke; riktig gjør det.
+        QVERIFY(!m_vault->approveMember(key, waiting.value("id").toString(), QStringLiteral("0000-0000")));
+        QVERIFY2(m_vault->approveMember(key, waiting.value("id").toString(), waiting.value("fingerprint").toString()),
+                 qPrintable(m_vault->errorMessage()));
+        QVERIFY(m_vault->members(key).at(1).toMap().value("approved").toBool());
+        QMetaObject::invokeMethod(membersDialog, "close");
+        QMetaObject::invokeMethod(page, "openDialog", Q_ARG(QVariant, QVariant(QStringLiteral("none"))));
+
+        // Bjørn kan nå lese det Anne lagret.
+        const auto opened = SqlStore::openShared(loc, bjorn);
+        QVERIFY2(opened.result.ok(), qPrintable(opened.result.message));
+        QCOMPARE(opened.store->data().entries.first().password, QStringLiteral("team-hemmelighet"));
+
+        // Etter låsing åpnes den felles databasen automatisk med nøkkelparet.
+        m_vault->lock();
+        m_vault->unlock(QStringLiteral("pw"));
+        QTRY_VERIFY_WITH_TIMEOUT(m_vault->isUnlocked(), 20000);
+        QTRY_COMPARE_WITH_TIMEOUT(m_vault->openSourceCount(), before + 1, 30000);
+        QCOMPARE(m_vault->entry(id).value("password").toString(), QStringLiteral("team-hemmelighet"));
+
+        QVERIFY(m_vault->removeConnection(key));
+        QCOMPARE(m_vault->sources().size(), before);
+    }
+
+    // Synk og konflikter: et annet medlem endrer og sletter mens appen har databasen åpen.
+    void sharedSyncAndConflicts()
+    {
+        const QString server = qEnvironmentVariable("HVELV_SQL_SERVER");
+        if (server.isEmpty())
+            QSKIP("Sett HVELV_SQL_SERVER (f.eks. localhost) for å teste synk.");
+        const QString db = QStringLiteral("HvelvTest_sync_") + QUuid::createUuid().toString(QUuid::Id128).left(8);
+        const auto cleanup = qScopeGuard([&] { dropTestDatabases(server, {db}); });
+        const SqlLocation loc{server, db};
+
+        QSignalSpy finished(m_vault, &VaultController::connectionFinished);
+        m_vault->addSharedConnection(QStringLiteral("Synk"), server, db, QStringLiteral("Anne"), true);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 30000);
+        QVERIFY2(finished.first().at(0).toBool(), qPrintable(finished.first().at(1).toString()));
+        const QString key = m_vault->sources().last().toMap().value("key").toString();
+        const auto removeAfter = qScopeGuard([&] { m_vault->removeConnection(key); });
+
+        SharedIdentity bjorn;
+        QVERIFY(SqlStore::registerMember(loc, QStringLiteral("Bjørn"), bjorn).ok());
+        m_vault->refreshMembers(key);
+        const QVariantMap waiting = m_vault->members(key).at(1).toMap();
+        QVERIFY(m_vault->approveMember(key, waiting.value("id").toString(), waiting.value("fingerprint").toString()));
+
+        QVariantMap n = m_vault->newEntry(-1, key);
+        n["title"] = QStringLiteral("Delt konto");
+        n["password"] = QStringLiteral("fra-anne");
+        const QString id = m_vault->saveEntry(n);
+        QVERIFY2(!id.isEmpty(), qPrintable(m_vault->errorMessage()));
+        const QString localId = id.mid(key.size() + 1);
+
+        auto other = SqlStore::openShared(loc, bjorn);
+        QVERIFY2(other.result.ok(), qPrintable(other.result.message));
+        const auto bjornSaves = [&](const QString &password) {
+            auto s = other.store->fetchChanges(other.store->changeToken());
+            other.store->adopt(std::move(s), other.store->applyCount());
+            Entry e = *other.store->data().entry(localId);
+            e.password = password;
+            e.updatedAt = QDateTime::currentDateTimeUtc();
+            return other.store->apply({.upsertEntries = {e}}).ok();
+        };
+
+        // 1. Synk henter Bjørns endring.
+        QVERIFY(bjornSaves(QStringLiteral("fra-bjorn-1")));
+        QSignalSpy synced(m_vault, &VaultController::synced);
+        m_vault->syncNow();
+        QTRY_VERIFY_WITH_TIMEOUT(!synced.isEmpty(), 20000);
+        QVERIFY(synced.last().at(1).toBool());
+        QCOMPARE(m_vault->entry(id).value("password").toString(), QStringLiteral("fra-bjorn-1"));
+
+        // 2. Redigering startet før Bjørns endring, som synk har hentet: konflikt i appen.
+        QSignalSpy conflicts(m_vault, &VaultController::entryConflict);
+        QVariantMap mine = m_vault->entry(id);
+        mine["password"] = QStringLiteral("fra-anne-2");
+        QVERIFY(bjornSaves(QStringLiteral("fra-bjorn-2")));
+        synced.clear();
+        m_vault->syncNow();
+        QTRY_VERIFY_WITH_TIMEOUT(!synced.isEmpty(), 20000);
+        QCOMPARE(m_vault->saveEntry(mine), QString());
+        QCOMPARE(conflicts.size(), 1);
+        QVariantMap info = conflicts.first().at(0).toMap();
+        QVERIFY(!info.value("deleted").toBool());
+        QVERIFY(info.value("fields").toStringList().contains(QStringLiteral("Passord")));
+        QVERIFY(!info.value("updatedBy").toString().isEmpty());
+        QVERIFY(m_vault->errorMessage().contains(QStringLiteral("endret av")));
+
+        QObject *dialog = findByName(m_window, "conflictDialog");
+        QVERIFY(dialog);
+        QMetaObject::invokeMethod(dialog, "show", Q_ARG(QVariant, info));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        snap(QStringLiteral("ui-33-conflict"));
+        QMetaObject::invokeMethod(dialog, "close");
+
+        // «Lagre min versjon» overskriver Bjørns, som havner i passordhistorikken.
+        QCOMPARE(m_vault->resolveConflict(info.value("mine").toMap(), true), id);
+        QCOMPARE(m_vault->entry(id).value("password").toString(), QStringLiteral("fra-anne-2"));
+        auto check = SqlStore::openShared(loc, bjorn);
+        QCOMPARE(check.store->data().entry(localId)->password, QStringLiteral("fra-anne-2"));
+        QCOMPARE(check.store->data().entry(localId)->passwordHistory.first().password, QStringLiteral("fra-bjorn-2"));
+
+        // 3. Bjørn lagrer, og appen lagrer før neste synk: databasen avviser, appen henter og viser konflikt.
+        mine = m_vault->entry(id);
+        mine["notes"] = QStringLiteral("notat fra Anne");
+        QVERIFY(bjornSaves(QStringLiteral("fra-bjorn-3")));
+        conflicts.clear();
+        QCOMPARE(m_vault->saveEntry(mine), QString());
+        QCOMPARE(conflicts.size(), 1);
+        info = conflicts.first().at(0).toMap();
+        QCOMPARE(m_vault->entry(id).value("password").toString(), QStringLiteral("fra-bjorn-3")); // hentet
+        // «Bruk deres» lar Bjørns versjon stå.
+        QCOMPARE(m_vault->resolveConflict(info.value("mine").toMap(), false), id);
+        QCOMPARE(m_vault->entry(id).value("password").toString(), QStringLiteral("fra-bjorn-3"));
+
+        // 4. Bjørn sletter mens appen redigerer: «Lagre som ny» gir en ny oppføring.
+        mine = m_vault->entry(id);
+        mine["notes"] = QStringLiteral("viktig");
+        {
+            auto s = other.store->fetchChanges(other.store->changeToken());
+            other.store->adopt(std::move(s), other.store->applyCount());
+            QVERIFY(other.store->apply({.deleteEntryIds = {localId}}).ok());
+        }
+        conflicts.clear();
+        QCOMPARE(m_vault->saveEntry(mine), QString());
+        QCOMPARE(conflicts.size(), 1);
+        info = conflicts.first().at(0).toMap();
+        QVERIFY(info.value("deleted").toBool());
+        QVERIFY(m_vault->entry(id).isEmpty());
+        const QString recreated = m_vault->resolveConflict(info.value("mine").toMap(), true);
+        QVERIFY2(!recreated.isEmpty() && recreated != id, qPrintable(m_vault->errorMessage()));
+        QVERIFY(recreated.startsWith(key + ':'));
+        QCOMPARE(m_vault->entry(recreated).value("notes").toString(), QStringLiteral("viktig"));
+    }
+
     // Kopier filhvelvet til SQL Server, åpne det derfra, lagre, og opprett en ny tom database.
     void sqlServerFlow()
     {
@@ -770,6 +974,54 @@ private slots:
         QCOMPARE(m_vault->entries()->count(), 0);
         QCOMPARE(m_vault->totalCount(), 0);
         QTRY_VERIFY(!findByName(m_window, "vaultPage"));
+    }
+
+    // Første oppstart i en egen motor (egen Vault-singleton) uten lagret hvelv.
+    void firstRunWelcome()
+    {
+        const QString defaultFile = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation)
+                                    + QStringLiteral("/Hvelv/mitt-hvelv.hvelv");
+        if (QFileInfo::exists(defaultFile))
+            QSKIP("Standard hvelvfil finnes på denne maskinen, så det er ikke første oppstart.");
+        QSettings().remove(QStringLiteral("vaultPath"));
+
+        QQmlApplicationEngine engine;
+        auto *vault = engine.singletonInstance<VaultController *>("Hvelv", "Vault");
+        QVERIFY(vault);
+        QVERIFY(vault->isFirstRun());
+        engine.loadFromModule("Hvelv", "Main");
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+        QVERIFY(window);
+        QTRY_VERIFY(findByName(window, "welcomePage"));
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        if (const QString dir = qEnvironmentVariable("HVELV_UI_SNAPSHOTS"); !dir.isEmpty()) {
+            QTest::qWait(300);
+            QVERIFY(window->grabWindow().save(QDir(dir).filePath(QStringLiteral("ui-30-welcome.png"))));
+        }
+
+        // SQL uten server avvises og blir på velkomstsiden.
+        vault->startSetup(QStringLiteral("sql"), QStringLiteral(" "));
+        QVERIFY(!vault->errorMessage().isEmpty());
+        QVERIFY(vault->isFirstRun());
+
+        // Valget gir opprettelsessiden, men lagres ikke før hvelvet faktisk er opprettet.
+        vault->startSetup(QStringLiteral("sql"), QStringLiteral("localhost\\SQLEXPRESS"));
+        QVERIFY(!vault->isFirstRun());
+        QVERIFY(vault->isSetupActive());
+        QVERIFY(vault->vaultIsSql());
+        QVERIFY(!vault->vaultExists());
+        QTRY_VERIFY(!findByName(window, "welcomePage"));
+        QVERIFY(!QSettings().contains(QStringLiteral("vaultPath")));
+
+        // Tilbake til velkomstsiden.
+        vault->restartSetup();
+        QVERIFY(vault->isFirstRun());
+        QTRY_VERIFY(findByName(window, "welcomePage"));
+
+        vault->startSetup(QStringLiteral("file"));
+        QVERIFY(!vault->vaultIsSql());
+        QCOMPARE(QFileInfo(vault->vaultPath()).fileName(), QStringLiteral("mitt-hvelv.hvelv"));
+        QVERIFY(!QSettings().contains(QStringLiteral("vaultPath")));
     }
 
     void cleanupTestCase()

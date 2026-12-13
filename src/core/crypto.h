@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QString>
 #include <cstdint>
 #include <optional>
 
@@ -41,5 +42,34 @@ std::optional<QByteArray> open(const QByteArray &key, const QByteArray &associat
 
 // Overskriver innholdet før bufferen frigjøres.
 void wipe(QByteArray &data);
+
+// ---- Offentlig nøkkel (felles database) ----------------------------------------------------
+
+constexpr int PublicKeySize = 32; // X25519
+constexpr int BoxOverhead = PublicKeySize + NonceSize + MacSize;
+
+struct KeyPair
+{
+    QByteArray secretKey; // 32 bytes, X25519
+    QByteArray publicKey; // 32 bytes
+};
+
+KeyPair generateKeyPair();
+QByteArray publicKeyOf(const QByteArray &secretKey);
+
+// Krypterer til mottakerens offentlige nøkkel: ny engangsnøkkel (X25519) -> BLAKE2b ->
+// XChaCha20-Poly1305. Resultat: engangsnøkkel[32] | nonce[24] | mac[16] | chiffertekst.
+QByteArray sealTo(const QByteArray &recipientPublicKey, const QByteArray &associatedData,
+                  const QByteArray &plainText);
+std::optional<QByteArray> openSealed(const QByteArray &secretKey, const QByteArray &associatedData,
+                                     const QByteArray &box);
+
+// BLAKE2b med nøkkel (MAC). Brukes til å binde et medlems offentlige nøkkel til databasenøkkelen.
+QByteArray keyedHash(const QByteArray &key, const QByteArray &data, int size = 32);
+bool equalConstantTime(const QByteArray &a, const QByteArray &b);
+
+// Kort, lesbart fingeravtrykk av en offentlig nøkkel, f.eks. "7F3A-91C2-0B5E-D4A8-6E1F-2C90"
+// (96 bit). To personer sammenligner det før et nytt medlem godkjennes.
+QString fingerprint(const QByteArray &publicKey);
 
 } // namespace hvelv::crypto

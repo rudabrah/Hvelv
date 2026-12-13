@@ -177,15 +177,37 @@ Item {
         }
         function onQrScanned(r) { if (root.visible) root.applyQr(r) }
         function onEntryChanged(id) {
-            if (id === root.source.id)
-                root.attachments = Vault.entry(id).attachments || []
+            if (id !== root.source.id)
+                return
+            // Vedlegg lagres med en gang; redigeringen bygger videre på den nye versjonen
+            // (ellers ville lagring se ut som en konflikt med deg selv).
+            const current = Vault.entry(id)
+            root.attachments = current.attachments || []
+            root.source.updatedAt = current.updatedAt
+        }
+        function onEntryConflict(info) {
+            if (root.visible && info.id === root.source.id)
+                conflict.show(info)
+        }
+    }
+
+    ConflictDialog {
+        id: conflict
+        onKeepMine: (mine) => {
+            const id = Vault.resolveConflict(mine, true)
+            if (id !== "")
+                root.saved(id)
+        }
+        onUseTheirs: {
+            Vault.resolveConflict({}, false)
+            root.cancelled()
         }
     }
 
     onSourceChanged: load()
     Component.onCompleted: { Vault.clearError(); load() }
 
-    Shortcut { sequence: StandardKey.Save; enabled: root.visible; onActivated: root.save() }
+    Shortcut { sequences: [StandardKey.Save]; enabled: root.visible; onActivated: root.save() }
     Shortcut { sequence: "Esc"; enabled: root.visible; onActivated: root.cancelled() }
 
     ColumnLayout {

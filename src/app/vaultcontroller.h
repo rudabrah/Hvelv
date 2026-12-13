@@ -1,6 +1,8 @@
 #pragma once
 
 #include "importexport.h"
+#include "sqlstore.h"
+#include "storeopen.h"
 #include "vaultstore.h"
 
 #include <QFutureWatcher>
@@ -33,6 +35,12 @@ class VaultController : public QObject
     Q_PROPERTY(QString vaultPath READ vaultPath NOTIFY vaultPathChanged)
     Q_PROPERTY(bool vaultExists READ vaultExists NOTIFY vaultPathChanged)
     Q_PROPERTY(bool vaultIsSql READ vaultIsSql NOTIFY vaultPathChanged)
+    // Første oppstart: ingen hvelv valgt ennå, så velkomstsiden vises.
+    Q_PROPERTY(bool firstRun READ isFirstRun NOTIFY vaultPathChanged)
+    // Brukeren har valgt i velkomstsiden, men ikke opprettet hvelvet ennå (kan gå tilbake).
+    Q_PROPERTY(bool setupActive READ isSetupActive NOTIFY vaultPathChanged)
+    // SQL Server-instanser på denne PC-en, som servernavn ("localhost", "localhost\\SQLEXPRESS").
+    Q_PROPERTY(QStringList localSqlServers READ localSqlServers CONSTANT)
     Q_PROPERTY(QString vaultDisplayName READ vaultDisplayName NOTIFY vaultPathChanged)
     Q_PROPERTY(bool unlocked READ isUnlocked NOTIFY unlockedChanged)
     // Åpne databaser: [{key, name, location, displayLocation, isMain, isSql, open, opening, error, count}]
@@ -74,6 +82,9 @@ public:
     QString vaultPath() const { return m_path; }
     bool vaultExists() const;
     bool vaultIsSql() const;
+    bool isFirstRun() const;
+    bool isSetupActive() const;
+    QStringList localSqlServers() const;
     QString vaultDisplayName() const;
     bool isUnlocked() const { return !m_sources.isEmpty() && m_sources.first().store; }
     QVariantList sources() const;
@@ -116,6 +127,10 @@ public:
     Q_INVOKABLE void lock();
     Q_INVOKABLE void changeMasterPassword(const QString &current, const QString &next);
     Q_INVOKABLE QUrl defaultVaultUrl() const;
+    // Velkomstsiden: "sql" (ny database HvelvPersonlig på server) eller "file" (standard hvelvfil).
+    // Valget lagres først når hvelvet er opprettet.
+    Q_INVOKABLE void startSetup(const QString &kind, const QString &server = {});
+    Q_INVOKABLE void restartSetup();
 
     // Oppføringer
     // sourceKey: databasen oppføringen skal lagres i (tom = hoveddatabasen)
@@ -158,6 +173,21 @@ public:
     Q_INVOKABLE void addSqlConnection(const QString &name, const QString &server, const QString &database,
                                       const QString &password, bool create);
     Q_INVOKABLE void unlockConnection(const QString &key, const QString &password);
+    // Felles database: opprett (du blir første medlem) eller bli med (registrer deg og vent på
+    // godkjenning). Nøkkelparet lagres kryptert i hoveddatabasen. Resultat -> connectionFinished.
+    Q_INVOKABLE void addSharedConnection(const QString &name, const QString &server, const QString &database,
+                                         const QString &displayName, bool create);
+    Q_INVOKABLE void retryConnection(const QString &key); // f.eks. etter at du er godkjent
+    Q_INVOKABLE void refreshMembers(const QString &key);
+    // Henter endringer fra alle SQL-databaser nå (ellers hvert 20. sekund).
+    Q_INVOKABLE void syncNow() { syncAll(true); }
+    // Etter entryConflict: keepMine lagrer din versjon over deres (eller som ny oppføring hvis
+    // den er slettet). Returnerer id-en som ble lagret, tom ellers.
+    Q_INVOKABLE QString resolveConflict(const QVariantMap &mine, bool keepMine);
+    // Medlemmer i en åpen felles database: [{id, displayName, login, fingerprint, approved, isMe, registeredAt}]
+    Q_INVOKABLE QVariantList members(const QString &key);
+    // Godkjenner bare hvis fingeravtrykket fortsatt er det brukeren har sammenlignet.
+    Q_INVOKABLE bool approveMember(const QString &key, const QString &memberId, const QString &fingerprint);
     Q_INVOKABLE bool removeConnection(const QString &key); // sletter ikke selve databasen
     Q_INVOKABLE QString displayPath(const QUrl &file) const;
     // Kopierer (eller flytter) en oppføring til en annen åpen database. Returnerer ny id.
@@ -207,6 +237,11 @@ signals:
     void masterPasswordChanged();
     void dataChanged();                     // oppføringer eller kontakter er endret
     void entryChanged(const QString &id);   // f.eks. nytt vedlegg
+    // Noen andre har endret eller slettet oppføringen du prøvde å lagre. info: {id, title,
+    // mine (kartet du prøvde å lagre), theirs (nåværende, tom hvis slettet), deleted,
+    // updatedBy, updatedAt, fields (navn på felt som er forskjellige)}.
+    void entryConflict(const QVariantMap &info);
+    void synced(const QString &key, bool changed); // etter hver henting fra en SQL-database
     void importPreviewReady(const QVariantMap &preview);
     void exportFinished(bool ok, const QString &message);
     void sourcesChanged();
@@ -218,6 +253,7 @@ signals:
     void quickSearchRequested(const QString &windowTitle, bool forAutoType);
     void qrScanned(const QVariantMap &result);
     void toast(const QString &message);
+    void setupFinished(); // første hvelv er opprettet fra velkomstsiden
     void showAttentionRequested(); // fra varsel i systemkurven
 
 protected:
@@ -236,6 +272,12 @@ private:
         std::shared_ptr<hvelv::VaultStore> store; // null = ikke åpnet (se error)
         QString error;
         bool opening = false;
+        bool shared = false;   // felles database (åpnes med nøkkelpar, ikke passord)
+        bool pending = false;  // felles: venter på godkjenning
+        QString fingerprint;   // felles: fingeravtrykket til din nøkkel
+        bool syncing = false;  // henter endringer i bakgrunnen
+        QString syncError;     // siste synkfeil (vises under «Databaser…»)
+        QDateTime lastSync;
     };
     static const QString MainKey;
     static QString sourceKeyOf(const QString &id);
@@ -253,6 +295,17 @@ private:
     void startMain(std::shared_ptr<hvelv::VaultStore> store);
     void openSource(const QString &key, const QByteArray &password, bool create,
                     const std::function<void(bool, const QString &)> &done);
+    void openShared(const QString &key, const hvelv::SharedIdentity &identity,
+                    const std::function<void(bool, const QString &)> &done);
+    static hvelv::SharedIdentity identityOf(const QJsonObject &connection);
+    void syncAll(bool manual);
+    void syncSource(const QString &key, bool manual);
+    bool syncSourceNow(const QString &key); // i GUI-tråden, ved konflikt
+    void afterSync(const QString &key, bool dataChanged, bool membersChanged);
+    void reportConflict(const QVariantMap &mine, const QString &id);
+    // Åpner med opener i en arbeidstråd (passord eller nøkkelpar).
+    void openSourceWith(const QString &key, std::function<hvelv::OpenedStore()> opener,
+                        const std::function<void(bool, const QString &)> &done);
     void addConnection(const QString &name, const QString &location, const QString &password, bool create);
     bool updateConnections(const std::function<void(QJsonArray &)> &fn);
     void rebuildMerged();
@@ -269,6 +322,7 @@ private:
     QString m_path;
     bool m_sessionOnlyPath = false;
     bool m_sqlCreate = false; // valgt SQL-database skal opprettes, ikke åpnes
+    bool m_setupActive = false;
     QList<Source> m_sources;  // tom = låst
     hvelv::VaultData m_merged;
     int m_generation = 0;     // økes ved låsing, så svar fra bakgrunnsåpning kan forkastes
@@ -282,6 +336,9 @@ private:
     QTimer m_idleTimer;
     QTimer m_clipboardTimer;
     QTimer m_refreshTimer;
+    QTimer m_syncTimer;
+    static constexpr int SyncIntervalMs = 20 * 1000;
+    hvelv::VaultStore::Error m_lastCommitError = hvelv::VaultStore::Error::None;
     QString m_lastClipboard;
     QDate m_lastRefreshDate;
     QSet<QString> m_notified; // "id|yyyy-MM-dd"

@@ -1,6 +1,7 @@
 #include "crypto.h"
 
 #include <QRandomGenerator>
+#include <QStringList>
 #include <monocypher.h>
 
 #include <memory>
@@ -80,6 +81,100 @@ void wipe(QByteArray &data)
     if (!data.isEmpty())
         crypto_wipe(data.data(), size_t(data.size()));
     data.clear();
+}
+
+// ---- Offentlig nøkkel -------------------------------------------------------------------------
+
+namespace {
+
+// Nøkkel for én forsegling: BLAKE2b(delt hemmelighet | engangsnøkkel | mottaker).
+QByteArray boxKey(const QByteArray &secretKey, const QByteArray &otherPublic,
+                  const QByteArray &ephemeralPublic, const QByteArray &recipientPublic)
+{
+    QByteArray shared(KeySize, Qt::Uninitialized);
+    crypto_x25519(u8(shared), u8(secretKey), u8(otherPublic));
+    QByteArray input = QByteArray("hvelv-box-v1\n") + shared + ephemeralPublic + recipientPublic;
+    QByteArray key(KeySize, Qt::Uninitialized);
+    crypto_blake2b(u8(key), KeySize, u8(input), size_t(input.size()));
+    wipe(shared);
+    wipe(input);
+    return key;
+}
+
+} // namespace
+
+KeyPair generateKeyPair()
+{
+    KeyPair kp;
+    kp.secretKey = randomBytes(KeySize);
+    kp.publicKey = publicKeyOf(kp.secretKey);
+    return kp;
+}
+
+QByteArray publicKeyOf(const QByteArray &secretKey)
+{
+    if (secretKey.size() != KeySize)
+        throw std::invalid_argument("ugyldig nøkkellengde");
+    QByteArray pk(PublicKeySize, Qt::Uninitialized);
+    crypto_x25519_public_key(u8(pk), u8(secretKey));
+    return pk;
+}
+
+QByteArray sealTo(const QByteArray &recipientPublicKey, const QByteArray &associatedData,
+                  const QByteArray &plainText)
+{
+    if (recipientPublicKey.size() != PublicKeySize)
+        throw std::invalid_argument("ugyldig offentlig nøkkel");
+    KeyPair ephemeral = generateKeyPair();
+    QByteArray key = boxKey(ephemeral.secretKey, recipientPublicKey, ephemeral.publicKey, recipientPublicKey);
+    wipe(ephemeral.secretKey);
+    const Sealed s = seal(key, associatedData, plainText);
+    wipe(key);
+    return ephemeral.publicKey + s.nonce + s.mac + s.cipherText;
+}
+
+std::optional<QByteArray> openSealed(const QByteArray &secretKey, const QByteArray &associatedData,
+                                     const QByteArray &box)
+{
+    if (secretKey.size() != KeySize || box.size() < BoxOverhead)
+        return std::nullopt;
+    const QByteArray ephemeralPublic = box.left(PublicKeySize);
+    QByteArray key = boxKey(secretKey, ephemeralPublic, ephemeralPublic, publicKeyOf(secretKey));
+    auto plain = open(key, associatedData, box.mid(PublicKeySize, NonceSize),
+                      box.mid(PublicKeySize + NonceSize, MacSize), box.mid(BoxOverhead));
+    wipe(key);
+    return plain;
+}
+
+QByteArray keyedHash(const QByteArray &key, const QByteArray &data, int size)
+{
+    if (key.isEmpty() || key.size() > 64 || size < 16 || size > 64)
+        throw std::invalid_argument("ugyldig nøkkel eller lengde");
+    QByteArray out(size, Qt::Uninitialized);
+    crypto_blake2b_keyed(u8(out), size_t(size), u8(key), size_t(key.size()), u8(data), size_t(data.size()));
+    return out;
+}
+
+bool equalConstantTime(const QByteArray &a, const QByteArray &b)
+{
+    if (a.size() != b.size())
+        return false;
+    uint8_t diff = 0;
+    for (qsizetype i = 0; i < a.size(); ++i)
+        diff |= uint8_t(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+QString fingerprint(const QByteArray &publicKey)
+{
+    const QByteArray input = QByteArray("hvelv-fingerprint-v1\n") + publicKey;
+    QByteArray hash(12, Qt::Uninitialized);
+    crypto_blake2b(u8(hash), size_t(hash.size()), u8(input), size_t(input.size()));
+    const QString hex = QString::fromLatin1(hash.toHex()).toUpper();
+    QStringList groups;
+    for (int i = 0; i < hex.size(); i += 4)
+        groups << hex.mid(i, 4);
+    return groups.join(QLatin1Char('-'));
 }
 
 } // namespace hvelv::crypto

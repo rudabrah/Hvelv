@@ -11,6 +11,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QTimeZone>
 #include <QtTest>
@@ -39,6 +40,49 @@ private slots:
         auto tampered = sealed.cipherText;
         tampered[0] = char(tampered[0] ^ 1);
         QVERIFY(!crypto::open(key, "ad", sealed.nonce, sealed.mac, tampered));
+    }
+
+    void sealToPublicKey()
+    {
+        const crypto::KeyPair anne = crypto::generateKeyPair();
+        const crypto::KeyPair bjorn = crypto::generateKeyPair();
+        QCOMPARE(int(anne.publicKey.size()), crypto::PublicKeySize);
+        QCOMPARE(crypto::publicKeyOf(anne.secretKey), anne.publicKey);
+        QVERIFY(anne.publicKey != bjorn.publicKey);
+
+        const QByteArray box = crypto::sealTo(anne.publicKey, "ad", "databasenøkkel");
+        QCOMPARE(int(box.size()), crypto::BoxOverhead + int(QByteArray("databasenøkkel").size()));
+        auto plain = crypto::openSealed(anne.secretKey, "ad", box);
+        QVERIFY(plain);
+        QCOMPARE(*plain, QByteArray("databasenøkkel"));
+        // Ny engangsnøkkel hver gang
+        QVERIFY(crypto::sealTo(anne.publicKey, "ad", "databasenøkkel") != box);
+
+        QVERIFY(!crypto::openSealed(bjorn.secretKey, "ad", box));     // feil mottaker
+        QVERIFY(!crypto::openSealed(anne.secretKey, "annen", box));   // feil AD
+        QByteArray tampered = box;
+        tampered[0] = char(tampered[0] ^ 1);                          // byttet engangsnøkkel
+        QVERIFY(!crypto::openSealed(anne.secretKey, "ad", tampered));
+        QVERIFY(!crypto::openSealed(anne.secretKey, "ad", box.left(crypto::BoxOverhead - 1)));
+    }
+
+    void fingerprintAndKeyedHash()
+    {
+        const crypto::KeyPair kp = crypto::generateKeyPair();
+        const QString fp = crypto::fingerprint(kp.publicKey);
+        static const QRegularExpression format(QStringLiteral("^[0-9A-F]{4}(-[0-9A-F]{4}){5}$"));
+        QVERIFY2(format.match(fp).hasMatch(), qPrintable(fp));
+        QCOMPARE(crypto::fingerprint(kp.publicKey), fp);
+        QVERIFY(crypto::fingerprint(crypto::generateKeyPair().publicKey) != fp);
+
+        const QByteArray key = crypto::randomBytes(crypto::KeySize);
+        const QByteArray mac = crypto::keyedHash(key, "data");
+        QCOMPARE(int(mac.size()), 32);
+        QCOMPARE(crypto::keyedHash(key, "data"), mac);
+        QVERIFY(crypto::keyedHash(key, "Data") != mac);
+        QVERIFY(crypto::keyedHash(crypto::randomBytes(crypto::KeySize), "data") != mac);
+        QVERIFY(crypto::equalConstantTime(mac, crypto::keyedHash(key, "data")));
+        QVERIFY(!crypto::equalConstantTime(mac, mac.left(31)));
     }
 
     void argon2idIsDeterministic()
