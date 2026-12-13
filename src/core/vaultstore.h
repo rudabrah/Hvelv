@@ -51,6 +51,8 @@ public:
     virtual const VaultData &data() const = 0;
 
     virtual Result apply(const ChangeSet &changes) = 0;
+    // Felles SQL-database henter hemmeligheter ved behov; ellers er alt lastet.
+    virtual bool hasSecrets(const QString &entryId) const { Q_UNUSED(entryId) return true; }
     // Treg (Argon2): kjør utenfor GUI-tråden. Bekrefter nåværende passord først.
     virtual Result changePassword(const QByteArray &current, const QByteArray &next) = 0;
 };

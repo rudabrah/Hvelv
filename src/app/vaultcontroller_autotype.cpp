@@ -154,6 +154,8 @@ void VaultController::requestAutoType()
 
 bool VaultController::autoType(const QString &entryId, bool rememberWindow)
 {
+    if (!data().entry(entryId) || !useSecrets(entryId, QStringLiteral("autotype")))
+        return false;
     const Entry *current = data().entry(entryId);
     if (!current)
         return false;

@@ -136,6 +136,8 @@ void VaultController::cancelImport()
 
 bool VaultController::exportCsv(const QUrl &target, const QString &sourceKey)
 {
+    if (!ensureAllSecrets(sourceKey, QStringLiteral("eksportert"), QStringLiteral("CSV")))
+        return false;
     const VaultData *src = localData(sourceKey);
     if (!src)
         return false;
@@ -153,8 +155,10 @@ bool VaultController::exportCsv(const QUrl &target, const QString &sourceKey)
 
 void VaultController::exportVault(const QUrl &target, const QString &password, const QString &sourceKey)
 {
+    if (m_busy || !ensureAllSecrets(sourceKey, QStringLiteral("eksportert"), QStringLiteral("kryptert kopi")))
+        return;
     const VaultData *src = localData(sourceKey);
-    if (!src || m_busy)
+    if (!src)
         return;
     const QString srcLocation = source(sourceKey.isEmpty() ? MainKey : sourceKey)->location;
     QString path = localPath(target);
@@ -193,8 +197,10 @@ void VaultController::exportVault(const QUrl &target, const QString &password, c
 void VaultController::exportToSql(const QString &server, const QString &database, const QString &password,
                                   const QString &sourceKey)
 {
+    if (m_busy || !ensureAllSecrets(sourceKey, QStringLiteral("eksportert"), QStringLiteral("SQL Server")))
+        return;
     const VaultData *src = localData(sourceKey);
-    if (!src || m_busy)
+    if (!src)
         return;
     const SqlLocation loc{server.trimmed(), database.trimmed()};
     if (loc.server.isEmpty() || !SqlLocation::isValidDatabaseName(loc.database)) {

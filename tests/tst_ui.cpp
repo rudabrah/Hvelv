@@ -146,6 +146,26 @@ class TestUi : public QObject
     QString m_expiredId;
     QString m_contactId;
 
+    // Felles database: hemmelighetene hentes ved behov. Ber om dem og venter.
+    bool loadSecrets(const QString &id)
+    {
+        if (!m_vault->needsSecrets(id))
+            return true;
+        QSignalSpy ready(m_vault, &VaultController::secretsReady);
+        m_vault->requestSecrets(id);
+        if (!QTest::qWaitFor([&] { return !ready.isEmpty(); }, 20000))
+            return false;
+        return ready.last().at(1).toBool();
+    }
+
+    QStringList auditActions(const QString &key, const QString &entryId = {})
+    {
+        QStringList out;
+        for (const auto &v : m_vault->auditLog(key, entryId, 500))
+            out << v.toMap().value("action").toString();
+        return out;
+    }
+
     void snap(const QString &name)
     {
         const QString dir = qEnvironmentVariable("HVELV_UI_SNAPSHOTS");
@@ -765,6 +785,8 @@ private slots:
         // Bjørn kan nå lese det Anne lagret.
         const auto opened = SqlStore::openShared(loc, bjorn);
         QVERIFY2(opened.result.ok(), qPrintable(opened.result.message));
+        QVERIFY(opened.store->data().entries.first().password.isEmpty()); // hentes ved behov
+        opened.store->adoptSecrets(opened.store->fetchSecrets(id.mid(key.size() + 1), QStringLiteral("åpnet")));
         QCOMPARE(opened.store->data().entries.first().password, QStringLiteral("team-hemmelighet"));
 
         // Etter låsing åpnes den felles databasen automatisk med nøkkelparet.
@@ -772,7 +794,37 @@ private slots:
         m_vault->unlock(QStringLiteral("pw"));
         QTRY_VERIFY_WITH_TIMEOUT(m_vault->isUnlocked(), 20000);
         QTRY_COMPARE_WITH_TIMEOUT(m_vault->openSourceCount(), before + 1, 30000);
+
+        // Listen har bare metadata; hemmelighetene hentes når oppføringen åpnes, og det logges.
+        QVERIFY(m_vault->needsSecrets(id));
+        QVERIFY(m_vault->entry(id).value("password").toString().isEmpty());
+        QVERIFY(!m_vault->entry(id).value("secretsLoaded").toBool());
+        const QVariantList pending = m_vault->healthReport().value("sharedPending").toList();
+        QCOMPARE(pending.size(), 1);
+        QCOMPARE(pending.first().toMap().value("count").toInt(), 1);
+        QTRY_VERIFY(findByName(m_window, "vaultPage"));
+        page = findByName(m_window, "vaultPage");
+        QSignalSpy ready(m_vault, &VaultController::secretsReady);
+        page->setProperty("selectedId", id); // detaljvisningen ber om hemmelighetene
+        QTRY_VERIFY_WITH_TIMEOUT(!ready.isEmpty(), 20000);
+        QVERIFY2(ready.last().at(1).toBool(), qPrintable(ready.last().at(2).toString()));
         QCOMPARE(m_vault->entry(id).value("password").toString(), QStringLiteral("team-hemmelighet"));
+        QVERIFY(m_vault->healthReport().value("sharedPending").toList().isEmpty());
+        snap(QStringLiteral("ui-34-shared-details"));
+
+        m_vault->copyField(id, QStringLiteral("password"));
+        m_vault->logReveal(id, QStringLiteral("passord"));
+        m_vault->checkSharedHealth(key);
+        const QStringList actions = auditActions(key);
+        for (const char *expected : {"koblet til", "godkjent", "opprettet", "åpnet", "kopiert", "vist", "helsesjekk"})
+            QVERIFY2(actions.contains(QString::fromUtf8(expected)), expected);
+        for (const auto &v : m_vault->auditLog(key, id, 50))
+            QCOMPARE(v.toMap().value("entryId").toString(), id);
+        QMetaObject::invokeMethod(page, "openDialog", Q_ARG(QVariant, QVariant(QStringLiteral("audit"))));
+        QTRY_VERIFY(findByName(m_window, "auditLogDialog")->property("opened").toBool());
+        snap(QStringLiteral("ui-35-audit-log"));
+        QMetaObject::invokeMethod(page, "openDialog", Q_ARG(QVariant, QVariant(QStringLiteral("none"))));
+        page->setProperty("selectedId", QString());
 
         QVERIFY(m_vault->removeConnection(key));
         QCOMPARE(m_vault->sources().size(), before);
@@ -813,6 +865,7 @@ private slots:
         const auto bjornSaves = [&](const QString &password) {
             auto s = other.store->fetchChanges(other.store->changeToken());
             other.store->adopt(std::move(s), other.store->applyCount());
+            other.store->adoptSecrets(other.store->fetchSecrets(localId, QStringLiteral("åpnet")));
             Entry e = *other.store->data().entry(localId);
             e.password = password;
             e.updatedAt = QDateTime::currentDateTimeUtc();
@@ -825,6 +878,8 @@ private slots:
         m_vault->syncNow();
         QTRY_VERIFY_WITH_TIMEOUT(!synced.isEmpty(), 20000);
         QVERIFY(synced.last().at(1).toBool());
+        QVERIFY(m_vault->needsSecrets(id)); // endret av andre: hentes på nytt
+        QVERIFY(loadSecrets(id));
         QCOMPARE(m_vault->entry(id).value("password").toString(), QStringLiteral("fra-bjorn-1"));
 
         // 2. Redigering startet før Bjørns endring, som synk har hentet: konflikt i appen.
@@ -854,6 +909,7 @@ private slots:
         QCOMPARE(m_vault->resolveConflict(info.value("mine").toMap(), true), id);
         QCOMPARE(m_vault->entry(id).value("password").toString(), QStringLiteral("fra-anne-2"));
         auto check = SqlStore::openShared(loc, bjorn);
+        check.store->adoptSecrets(check.store->fetchSecrets(localId, QStringLiteral("åpnet")));
         QCOMPARE(check.store->data().entry(localId)->password, QStringLiteral("fra-anne-2"));
         QCOMPARE(check.store->data().entry(localId)->passwordHistory.first().password, QStringLiteral("fra-bjorn-2"));
 

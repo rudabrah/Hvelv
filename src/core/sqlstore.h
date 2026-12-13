@@ -5,6 +5,7 @@
 
 #include <QDateTime>
 #include <QHash>
+#include <QSet>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -66,7 +67,7 @@ struct Member
 class SqlStore final : public VaultStore
 {
 public:
-    static constexpr int SchemaVersion = 1;
+    static constexpr int SchemaVersion = 2;
 
     struct OpenResult
     {
@@ -98,6 +99,37 @@ public:
 
     Result apply(const ChangeSet &changes) override;
     Result changePassword(const QByteArray &current, const QByteArray &next) override;
+    bool hasSecrets(const QString &entryId) const override;
+
+    // ---- Hemmeligheter ved behov (felles database) ----
+    // I en felles database har listen bare klartekstkolonnene. Hemmelighetene (passord, TOTP,
+    // notater, egne felt, historikk, vedlegg) hentes med hv.GetEntrySecrets, som logger hentingen.
+    // fetchSecrets kan kjøres i en arbeidstråd; adoptSecrets kjøres i tråden som eier objektet.
+    struct SecretFetch
+    {
+        Result result;
+        QList<Entry> entries;
+        QHash<QString, QByteArray> rowVer;
+        QStringList rejected; // titler som ikke kunne dekrypteres (endret utenom Hvelv)
+    };
+    // entryId tom = alle. action havner i loggen («åpnet», «autotype», «eksportert», «helsesjekk» …).
+    SecretFetch fetchSecrets(const QString &entryId, const QString &action, const QString &detail = {}) const;
+    QStringList adoptSecrets(SecretFetch &&fetched); // id-ene som nå har hemmeligheter
+
+    // ---- Revisjonslogg (felles database; ingenting for personlige) ----
+    Result logEvent(const QString &action, const QString &entryId, const QString &detail = {}) const;
+    struct AuditRow
+    {
+        QDateTime at;
+        QString login;
+        QString memberId;
+        QString displayName;
+        QString action;
+        QString entryId;
+        QString title;
+        QString detail;
+    };
+    QList<AuditRow> auditLog(const QString &entryId, int limit, Result *error = nullptr) const;
 
     // ---- Synk ----
     // Det som er hentet fra databasen. fetchChanges kan kjøres i en arbeidstråd (leser bare
@@ -166,6 +198,7 @@ private:
     QString m_memberId;     // tom for personlig database
     QList<Member> m_members;
     QByteArray m_token;     // hv.ChangeToken da innholdet sist ble lest
+    QSet<QString> m_secretsLoaded; // felles database: oppføringer med hentede hemmeligheter
     quint64 m_applyCount = 0;
 };
 

@@ -31,12 +31,15 @@ FocusScope {
         healthDialog.close()
         settings.close()
         databases.close()
+        auditLog.close()
         if (name === "health")
             healthDialog.open()
         else if (name === "settings")
             settings.open()
         else if (name === "databases")
             databases.open()
+        else if (name === "audit")
+            auditLog.openFor("")
     }
 
     function focusList() {
@@ -100,6 +103,11 @@ FocusScope {
                     id: menu
                     MenuItem { text: "Kontaktpersoner…"; onTriggered: contacts.open() }
                     MenuItem { text: "Databaser…"; onTriggered: databases.open() }
+                    MenuItem {
+                        text: "Revisjonslogg…"
+                        enabled: Vault.sources.some(s => s.shared && s.open)
+                        onTriggered: auditLog.openFor("")
+                    }
                     MenuItem { text: "Passordhelse…"; onTriggered: healthDialog.open() }
                     MenuSeparator {}
                     MenuItem { text: "Importer…"; onTriggered: importer.start() }
@@ -363,6 +371,11 @@ FocusScope {
 
     ImportDialog {
         id: importer
+        anchors.centerIn: parent
+    }
+
+    AuditLogDialog {
+        id: auditLog
         anchors.centerIn: parent
     }
 

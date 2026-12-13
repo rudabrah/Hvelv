@@ -25,7 +25,7 @@ NetworkChecks *VaultController::net()
             m_breachCounts = counts;
             m_breachesChecked = true;
             emit healthChanged();
-            const int n = health::analyze(data(), QDate::currentDate(), 365, m_breachCounts).breached;
+            const int n = health::analyze(healthData(), QDate::currentDate(), 365, m_breachCounts).breached;
             emit breachCheckFinished(true, n == 0 ? QStringLiteral("Ingen av passordene er funnet i kjente datalekkasjer.")
                                                   : QStringLiteral("%1 oppføring(er) har passord som finnes i kjente datalekkasjer.").arg(n));
         });
@@ -41,7 +41,7 @@ bool VaultController::isNetworkBusy() const
 
 QVariantMap VaultController::healthReport() const
 {
-    const auto r = health::analyze(data(), QDate::currentDate(), 365, m_breachCounts);
+    const auto r = health::analyze(healthData(), QDate::currentDate(), 365, m_breachCounts);
     QVariantList items;
     for (const auto &i : r.issues) {
         const Entry *e = data().entry(i.entryId);
@@ -66,6 +66,8 @@ QVariantMap VaultController::healthReport() const
         {QStringLiteral("expired"), r.expired},
         {QStringLiteral("breachesChecked"), m_breachesChecked},
         {QStringLiteral("items"), items},
+        // Felles databaser med oppføringer som ikke er hentet: [{key, name, count}]
+        {QStringLiteral("sharedPending"), sharedHealthPending()},
     };
 }
 

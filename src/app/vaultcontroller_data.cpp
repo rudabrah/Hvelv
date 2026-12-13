@@ -126,6 +126,8 @@ QVariantMap VaultController::entry(const QString &id) const
     m[QStringLiteral("source")] = sourceKeyOf(e->id);
     m[QStringLiteral("sourceName")] = sourceName(sourceKeyOf(e->id));
     m[QStringLiteral("stored")] = true; // lagret fra før: updatedAt er versjonen redigeringen bygger på
+    m[QStringLiteral("shared")] = isSharedEntry(e->id);
+    m[QStringLiteral("secretsLoaded")] = !needsSecrets(e->id);
     return m;
 }
 
@@ -135,7 +137,8 @@ QString VaultController::saveEntry(const QVariantMap &map)
         return {};
 
     QVariantMap clean = map;
-    for (const char *k : {"daysLeft", "expiryStatus", "contacts", "typeLabel", "attachments", "passwordHistory", "stored"})
+    for (const char *k : {"daysLeft", "expiryStatus", "contacts", "typeLabel", "attachments", "passwordHistory", "stored",
+                          "shared", "secretsLoaded"})
         clean.remove(QString::fromLatin1(k));
     Entry e = Entry::fromJson(QJsonObject::fromVariantMap(clean));
     const bool wasStored = map.value(QStringLiteral("stored")).toBool();
@@ -187,6 +190,9 @@ QString VaultController::saveEntry(const QVariantMap &map)
         }
     }
 
+    // Felles database: historikk og vedlegg trengs for å lagre riktig.
+    if (needsSecrets(e.id) && !useSecrets(e.id, QStringLiteral("åpnet")))
+        return {};
     const QDateTime now = QDateTime::currentDateTimeUtc();
     if (const Entry *existing = data().entry(e.id)) {
         e.attachments = existing->attachments; // endres bare via add/removeAttachment

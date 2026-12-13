@@ -15,6 +15,8 @@ RowLayout {
     property bool copyable: true
     property bool sensitiveCopy: secret
     property bool revealed: false
+    property string auditId: ""    // felles database: «vist» logges for denne oppføringen
+    property string auditField: ""
     signal copyRequested()            // overstyr kopiering (f.eks. passord via controller)
     property bool customCopy: false
 
@@ -55,7 +57,11 @@ RowLayout {
     ToolButton {
         visible: root.secret
         text: root.revealed ? "Skjul" : "Vis"
-        onClicked: root.revealed = !root.revealed
+        onClicked: {
+            root.revealed = !root.revealed
+            if (root.revealed && root.auditId !== "")
+                Vault.logReveal(root.auditId, root.auditField || root.label)
+        }
     }
 
     ToolButton {

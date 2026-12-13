@@ -9,6 +9,10 @@
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QSqlRecord>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QRegularExpression>
 #include <QUuid>
 #include <QtTest>
 
@@ -44,6 +48,23 @@ public:
         if (!ok)
             qWarning() << q.lastError().text();
         return ok;
+    }
+    // Alle rader fra en spørring.
+    QList<QVariantList> rows(const QString &sql)
+    {
+        QList<QVariantList> out;
+        QSqlQuery q(QSqlDatabase::database(m_name, false));
+        if (!q.exec(sql)) {
+            qWarning() << q.lastError().text();
+            return out;
+        }
+        while (q.next()) {
+            QVariantList row;
+            for (int i = 0; i < q.record().count(); ++i)
+                row << q.value(i);
+            out << row;
+        }
+        return out;
     }
     // Alle verdier i en tabell som tekst/bytes, for å lete etter klartekst.
     QByteArrayList allValues(const QString &table)
@@ -239,8 +260,10 @@ private slots:
         const QByteArrayList entries = sql.allValues(QStringLiteral("hv.Entries"));
         QVERIFY(anyContains(entries, "Synlig tittel")); // metadata er lesbart i SSMS
         QVERIFY(anyContains(entries, "Kunde AS"));
-        for (const QByteArray secret : {e.password.toUtf8(), e.username.toUtf8(), e.totpSecret.toUtf8(),
-                                         e.url.toUtf8(), QByteArray("t-123"), QByteArray("gammelt")})
+        QVERIFY(anyContains(entries, e.url.toUtf8()));      // URL, brukernavn og tagger er metadata (skjema 2)
+        QVERIFY(anyContains(entries, e.username.toUtf8()));
+        for (const QByteArray secret : {e.password.toUtf8(), e.totpSecret.toUtf8(), QByteArray("t-123"),
+                                         QByteArray("gammelt"), e.notes.toUtf8(), e.renewalProcedure.toUtf8()})
             QVERIFY2(!anyContains(entries, secret), secret.constData());
         QVERIFY(!anyContains(sql.allValues(QStringLiteral("hv.Contacts")), "HemmeligKontaktnotat"));
     }
@@ -515,6 +538,10 @@ private slots:
         auto bjornStore = SqlStore::openShared(m_loc, bjorn);
         QVERIFY2(bjornStore.result.ok(), qPrintable(bjornStore.result.message));
         QCOMPARE(int(bjornStore.store->data().entries.size()), 1);
+        QVERIFY(bjornStore.store->data().entries.first().password.isEmpty()); // hentes ved behov
+        auto fetched = bjornStore.store->fetchSecrets(shared.id, QStringLiteral("åpnet"));
+        QVERIFY2(fetched.result.ok(), qPrintable(fetched.result.message));
+        QCOMPARE(bjornStore.store->adoptSecrets(std::move(fetched)), QStringList{shared.id});
         QCOMPARE(bjornStore.store->data().entries.first().password, shared.password);
         QVERIFY(bjornStore.store->apply({.upsertEntries = {sampleEntry(QStringLiteral("Fra Bjørn"))}}).ok());
         QCOMPARE(int(SqlStore::openShared(m_loc, anne).store->data().entries.size()), 2);
@@ -536,6 +563,229 @@ private slots:
         const QByteArrayList log = sql.allValues(QStringLiteral("hv.AuditLog"));
         QVERIFY(anyContains(log, "godkjent"));
         QVERIFY(anyContains(log, QStringLiteral("åpnet").toUtf8()));
+    }
+
+    // Felles database: listen har bare metadata, hemmeligheter hentes med logging, og loggen
+    // kan ikke skrives for et annet (eller ikke godkjent) medlem.
+    void sharedSecretsOnDemandAndAudit()
+    {
+        SharedIdentity anne;
+        auto created = SqlStore::createShared(m_loc, QStringLiteral("Anne"), anne);
+        QVERIFY2(created.result.ok(), qPrintable(created.result.message));
+        Entry a = sampleEntry(QStringLiteral("Med vedlegg"));
+        Attachment att;
+        att.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        att.name = QStringLiteral("hemmelig.pfx");
+        att.data = "pfx-innhold";
+        a.attachments << att;
+        const Entry b = sampleEntry(QStringLiteral("Annen"));
+        QVERIFY(created.store->apply({.upsertEntries = {a, b}}).ok());
+        QVERIFY(created.store->hasSecrets(a.id)); // det Anne selv har lagret
+
+        SharedIdentity bjorn;
+        QVERIFY(SqlStore::registerMember(m_loc, QStringLiteral("Bjørn"), bjorn).ok());
+        QVERIFY(created.store->refreshMembers().ok());
+        const Member waiting = created.store->members().at(1);
+        QVERIFY(created.store->approveMember(waiting.id, waiting.publicKey).ok());
+        auto bj = SqlStore::openShared(m_loc, bjorn);
+        QVERIFY2(bj.result.ok(), qPrintable(bj.result.message));
+        SqlStore &store = *bj.store;
+
+        // Listen: metadata, URL, brukernavn og tagger – ingen hemmeligheter.
+        const Entry *listed = store.data().entry(a.id);
+        QVERIFY(listed);
+        QCOMPARE(listed->title, a.title);
+        QCOMPARE(listed->url, a.url);
+        QCOMPARE(listed->username, a.username);
+        QCOMPARE(listed->tags, a.tags);
+        QVERIFY(listed->password.isEmpty());
+        QVERIFY(listed->totpSecret.isEmpty());
+        QVERIFY(listed->notes.isEmpty());
+        QVERIFY(listed->attachments.isEmpty());
+        QVERIFY(!store.hasSecrets(a.id));
+        // Prosedyrene gir heller ikke ut hemmeligheter uten henting.
+        RawSql sql(m_loc);
+        for (const auto &row : sql.rows(QStringLiteral("EXEC hv.ListEntries")))
+            QVERIFY(row.at(11).isNull());
+        QVERIFY(sql.rows(QStringLiteral("EXEC hv.ListAttachments")).isEmpty());
+
+        // Kan ikke lagres før den er hentet (ville tømt hemmelighetene).
+        Entry edited = *listed;
+        edited.notes = QStringLiteral("endret uten å hente");
+        QVERIFY(!store.apply({.upsertEntries = {edited}}).ok());
+
+        // Henting av én oppføring: med vedlegg, og logget.
+        auto one = store.fetchSecrets(a.id, QStringLiteral("åpnet"));
+        QVERIFY2(one.result.ok(), qPrintable(one.result.message));
+        QVERIFY(one.rejected.isEmpty());
+        QCOMPARE(store.adoptSecrets(std::move(one)), QStringList{a.id});
+        QVERIFY(store.hasSecrets(a.id));
+        QVERIFY(!store.hasSecrets(b.id));
+        const Entry *full = store.data().entry(a.id);
+        QCOMPARE(full->password, a.password);
+        QCOMPARE(full->totpSecret, a.totpSecret);
+        QCOMPARE(full->notes, a.notes);
+        QCOMPARE(int(full->attachments.size()), 1);
+        QCOMPARE(full->attachments.first().data, att.data);
+        QVERIFY(store.logEvent(QStringLiteral("kopiert"), a.id, QStringLiteral("passord")).ok());
+
+        // Nå kan den lagres, og endringen logges.
+        Entry change = *full;
+        change.notes = QStringLiteral("Bjørns notat");
+        QVERIFY(store.apply({.upsertEntries = {change}}).ok());
+        QVERIFY(store.hasSecrets(a.id));
+
+        // Synk: Anne endrer den andre oppføringen – Bjørns hentede hemmeligheter beholdes.
+        auto anne2 = SqlStore::openShared(m_loc, anne);
+        QVERIFY(anne2.result.ok());
+        auto fb = anne2.store->fetchSecrets(b.id, QStringLiteral("åpnet"));
+        anne2.store->adoptSecrets(std::move(fb));
+        Entry bChanged = *anne2.store->data().entry(b.id);
+        bChanged.title = QStringLiteral("Annen (endret)");
+        QVERIFY(anne2.store->apply({.upsertEntries = {bChanged}}).ok());
+        QVERIFY(store.adopt(store.fetchChanges(store.changeToken()), store.applyCount()).data);
+        QCOMPARE(store.data().entry(b.id)->title, QStringLiteral("Annen (endret)"));
+        QVERIFY(store.hasSecrets(a.id));
+        QCOMPARE(store.data().entry(a.id)->password, a.password);
+        // … men ikke når oppføringen selv er endret av andre.
+        auto fa = anne2.store->fetchSecrets(a.id, QStringLiteral("åpnet"));
+        anne2.store->adoptSecrets(std::move(fa));
+        Entry aChanged = *anne2.store->data().entry(a.id);
+        aChanged.password = QStringLiteral("nytt-passord");
+        QVERIFY(anne2.store->apply({.upsertEntries = {aChanged}}).ok());
+        QVERIFY(store.adopt(store.fetchChanges(store.changeToken()), store.applyCount()).data);
+        QVERIFY(!store.hasSecrets(a.id));
+        QVERIFY(store.data().entry(a.id)->password.isEmpty());
+
+        // Alt på én gang (helsesjekk): én loggrad.
+        auto all = store.fetchSecrets({}, QStringLiteral("helsesjekk"));
+        QVERIFY(all.result.ok());
+        QCOMPARE(int(all.entries.size()), 2);
+        QCOMPARE(store.adoptSecrets(std::move(all)).size(), 2);
+        QCOMPARE(store.data().entry(a.id)->password, QStringLiteral("nytt-passord"));
+
+        // Loggen: hvem, hva og hvilken oppføring – nyeste først.
+        VaultStore::Result error;
+        const auto log = store.auditLog({}, 100, &error);
+        QVERIFY2(error.ok(), qPrintable(error.message));
+        QStringList actions;
+        for (const auto &row : log)
+            actions << row.action;
+        for (const char *expected : {"opprettet", "koblet til", "godkjent", "åpnet", "kopiert", "endret", "helsesjekk"})
+            QVERIFY2(actions.contains(QString::fromUtf8(expected)), expected);
+        const auto copied = std::find_if(log.begin(), log.end(), [](const auto &row) { return row.action == QStringLiteral("kopiert"); });
+        QCOMPARE(copied->displayName, QStringLiteral("Bjørn"));
+        QCOMPARE(copied->entryId, a.id);
+        QCOMPARE(copied->title, a.title);
+        QCOMPARE(copied->detail, QStringLiteral("passord"));
+        QVERIFY(!copied->login.isEmpty());
+        const auto health = std::find_if(log.begin(), log.end(), [](const auto &row) { return row.action == QStringLiteral("helsesjekk"); });
+        QCOMPARE(health->detail, QStringLiteral("2 oppføringer"));
+        for (const auto &row : store.auditLog(a.id, 100))
+            QCOMPARE(row.entryId, a.id);
+        const auto approved = std::find_if(log.begin(), log.end(), [](const auto &row) { return row.action == QStringLiteral("godkjent"); });
+        QCOMPARE(approved->detail, QStringLiteral("Bjørn")); // navnet, ikke medlems-id-en
+
+        // Ikke godkjent eller ukjent medlem: ingen henting og ingen logging.
+        SharedIdentity carl;
+        QVERIFY(SqlStore::registerMember(m_loc, QStringLiteral("Carl"), carl).ok());
+        for (const QString &member : {carl.memberId, QStringLiteral("finnes-ikke")}) {
+            QVERIFY(!sql.exec(QStringLiteral("EXEC hv.GetEntrySecrets @MemberId = '%1', @Action = N'åpnet'").arg(member)));
+            QVERIFY(!sql.exec(QStringLiteral("EXEC hv.LogEvent @MemberId = '%1', @Action = N'falsk', @EntryId = NULL").arg(member)));
+        }
+        for (const auto &row : store.auditLog({}, 500))
+            QVERIFY(row.action != QStringLiteral("falsk"));
+    }
+
+    // En database i skjema 1 (laget av en eldre versjon av Hvelv) oppgraderes når den åpnes:
+    // URL, brukernavn og tagger flyttes ut av det krypterte innholdet til egne kolonner.
+    void upgradeFromSchemaV1()
+    {
+        // Bygg en versjon 1-database for hånd, med formatet slik det var.
+        {
+            SqlLocation master = m_loc;
+            master.database = QStringLiteral("master");
+            RawSql sql(master);
+            QVERIFY(sql.exec(QStringLiteral("CREATE DATABASE [%1]").arg(m_loc.database)));
+        }
+        RawSql sql(m_loc);
+        QVERIFY(sql.ok());
+        for (const QString script : {QStringLiteral(":/sql/v1.sql"), QStringLiteral(":/sql/sync.sql")}) {
+            QFile f(script);
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            static const QRegularExpression go(QStringLiteral("^\\s*GO\\s*$"),
+                                               QRegularExpression::MultilineOption | QRegularExpression::CaseInsensitiveOption);
+            for (const QString &batch : QString::fromUtf8(f.readAll()).split(go))
+                if (!batch.trimmed().isEmpty())
+                    QVERIFY(sql.exec(batch));
+        }
+        const QByteArray dbId = "db-v1-test";
+        const QByteArray key = crypto::randomBytes(crypto::KeySize);
+        const QByteArray salt = crypto::randomBytes(crypto::SaltSize);
+        const QByteArray kek = crypto::deriveKey("pw", salt, FastKdf);
+        const auto pack = [](const crypto::Sealed &s) { return s.nonce + s.mac + s.cipherText; };
+        const QByteArray keyAd = QByteArray("hvelv-sql-key-v1\n") + dbId + "\nargon2id:m=64,t=1,p=1\n" + salt;
+        const QList<std::pair<QString, QString>> meta{
+            {"SchemaVersion", "1"}, {"Kind", "personal"}, {"DatabaseId", QString::fromLatin1(dbId)},
+            {"KeyGeneration", "1"}, {"KdfAlgorithm", "argon2id"}, {"KdfMemoryKiB", "64"}, {"KdfPasses", "1"},
+            {"KdfLanes", "1"}, {"KdfSalt", QString::fromLatin1(salt.toBase64())},
+            {"WrappedKey", QString::fromLatin1(pack(crypto::seal(kek, keyAd, key)).toBase64())}};
+        for (const auto &[name, value] : meta)
+            QVERIFY(sql.exec(QStringLiteral("INSERT hv.Meta (Name, Value) VALUES (N'%1', N'%2')").arg(name, value)));
+
+        // Format 1: URL, brukernavn og tagger lå i det krypterte innholdet.
+        const auto insertV1 = [&](const Entry &e, const QString &storedTitle) {
+            const QJsonObject metaV1{{"id", e.id}, {"type", e.type}, {"title", e.title}, {"customer", e.customer},
+                                     {"system", e.system}, {"environment", e.environment}, {"owner", e.owner},
+                                     {"expiresAt", e.expiresAt.toString(Qt::ISODate)}, {"reminderDays", e.reminderDays},
+                                     {"reminderChannel", reminderChannelToString(e.reminderChannel)}};
+            QJsonObject secret = e.toJson(false);
+            for (const char *k : {"id", "type", "title", "customer", "system", "environment", "owner", "expiresAt",
+                                  "reminderDays", "reminderChannel", "contactIds", "attachments", "createdAt", "updatedAt"})
+                secret.remove(QLatin1String(k));
+            const QByteArray ad = QByteArray("hvelv-entry-v1\n") + dbId + "\n1\n" + QJsonDocument(metaV1).toJson(QJsonDocument::Compact);
+            const QByteArray payload = pack(crypto::seal(key, ad, QJsonDocument(secret).toJson(QJsonDocument::Compact)));
+            return sql.exec(QStringLiteral(
+                "INSERT hv.Entries (EntryId, EntryType, Title, Customer, SystemName, Environment, Owner, ExpiresAt, "
+                "ReminderDays, ReminderChannel, KeyGeneration, Payload, CreatedAt, UpdatedAt) VALUES "
+                "(N'%1', N'%2', N'%3', N'%4', N'%5', N'%6', N'%7', '%8', %9, N'%10', 1, 0x%11, SYSUTCDATETIME(), SYSUTCDATETIME())")
+                .arg(e.id, e.type, storedTitle, e.customer, e.system, e.environment, e.owner,
+                     e.expiresAt.toString(Qt::ISODate))
+                .arg(e.reminderDays)
+                .arg(reminderChannelToString(e.reminderChannel), QString::fromLatin1(payload.toHex())));
+        };
+        const Entry good = sampleEntry(QStringLiteral("Gammel"));
+        const Entry tampered = sampleEntry(QStringLiteral("Original"));
+        QVERIFY(insertV1(good, good.title));
+        QVERIFY(insertV1(tampered, QStringLiteral("Tuklet"))); // tittelen stemmer ikke med AD
+
+        auto opened = SqlStore::open(m_loc, "pw");
+        QVERIFY2(opened.result.ok(), qPrintable(opened.result.message));
+        QCOMPARE(opened.rejected, QStringList{QStringLiteral("Tuklet")});
+        const Entry *e = opened.store->data().entry(good.id);
+        QVERIFY(e);
+        QCOMPARE(e->password, good.password);
+        QCOMPARE(e->url, good.url);
+        QCOMPARE(e->username, good.username);
+        QCOMPARE(e->tags, good.tags);
+        QCOMPARE(e->notes, good.notes);
+
+        const auto cols = sql.rows(QStringLiteral("SELECT Url, Username, Tags, PayloadVersion FROM hv.Entries WHERE EntryId = N'%1'").arg(good.id));
+        QCOMPARE(cols.size(), 1);
+        QCOMPARE(cols.first().at(0).toString(), good.url);
+        QCOMPARE(cols.first().at(1).toString(), good.username);
+        QCOMPARE(cols.first().at(2).toString(), QStringLiteral("[\"a\",\"b\"]"));
+        QCOMPARE(cols.first().at(3).toInt(), 2);
+        QCOMPARE(sql.rows(QStringLiteral("SELECT Value FROM hv.Meta WHERE Name = N'SchemaVersion'")).first().first().toString(),
+                 QStringLiteral("2"));
+
+        // Lagring og ny åpning virker i det nye formatet.
+        Entry changed = *e;
+        changed.notes = QStringLiteral("etter oppgradering");
+        QVERIFY(opened.store->apply({.upsertEntries = {changed}}).ok());
+        auto again = SqlStore::open(m_loc, "pw");
+        QVERIFY(again.result.ok());
+        QCOMPARE(again.store->data().entry(good.id)->notes, QStringLiteral("etter oppgradering"));
     }
 
     void sharedApprovalRejectsSwappedKey()

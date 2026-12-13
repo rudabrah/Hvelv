@@ -16,6 +16,8 @@ ScrollView {
     readonly property var typeInfo: Vault.entryType(e.type || "login")
     property var otp: ({ valid: false })
     property bool showHistory: false
+    property string secretsError: ""
+    property var auditRows: null      // historikk fra revisjonsloggen (felles database)
 
     signal editRequested()
     signal deleteRequested()
@@ -41,13 +43,16 @@ ScrollView {
     function reload() {
         e = entryId !== "" ? Vault.entry(entryId) : ({})
         showHistory = false
+        // Felles database: hemmelighetene hentes (og logges) når oppføringen åpnes.
+        if (entryId !== "" && e.shared && !e.secretsLoaded && !Vault.secretsFailed(entryId))
+            Vault.requestSecrets(entryId)
     }
 
     function refreshOtp() {
         otp = entryId !== "" && e.totpSecret ? Vault.totp(entryId) : ({ valid: false })
     }
 
-    onEntryIdChanged: reload()
+    onEntryIdChanged: { secretsError = ""; auditRows = null; reload() }
     onRevisionChanged: reload()
     onEChanged: refreshOtp()
     Component.onCompleted: reload()
@@ -55,6 +60,12 @@ ScrollView {
     Connections {
         target: Vault
         function onEntryChanged(id) { if (id === root.entryId) root.reload() }
+        function onSecretsReady(id, ok, message) {
+            if (id !== root.entryId)
+                return
+            root.secretsError = ok ? "" : message
+            root.reload()
+        }
         function onDataChanged() { if (root.entryId !== "") root.reload() }
     }
 
@@ -98,6 +109,7 @@ ScrollView {
             Button {
                 text: "Rediger"
                 highlighted: true
+                enabled: !root.e.shared || root.e.secretsLoaded
                 onClicked: root.editRequested()
             }
             Button {
@@ -140,6 +152,34 @@ ScrollView {
                         onObjectRemoved: (index, object) => moveMenu.removeItem(object)
                     }
                 }
+            }
+        }
+
+        // --- Felles database: henting av hemmeligheter ---
+        RowLayout {
+            objectName: "secretsBanner"
+            visible: root.e.shared === true && !root.e.secretsLoaded
+            Layout.fillWidth: true
+            Layout.leftMargin: 24
+            Layout.rightMargin: 24
+            Layout.topMargin: 8
+            BusyIndicator {
+                running: parent.visible && root.secretsError === ""
+                visible: running
+                implicitWidth: 24
+                implicitHeight: 24
+            }
+            Label {
+                text: root.secretsError !== "" ? "Kunne ikke hente hemmelighetene: " + root.secretsError
+                      : "Henter passord og andre hemmeligheter … Hentingen logges i den felles databasen."
+                color: root.secretsError !== "" ? "#c42b1c" : palette.placeholderText
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+            Button {
+                text: "Prøv igjen"
+                visible: root.secretsError !== ""
+                onClicked: { root.secretsError = ""; Vault.requestSecrets(root.entryId) }
             }
         }
 
@@ -204,6 +244,8 @@ ScrollView {
                 secret: true
                 monospace: true
                 customCopy: true
+                auditId: root.e.shared ? root.entryId : ""
+                auditField: "passord"
                 onCopyRequested: Vault.copyField(root.entryId, "password")
             }
             RowLayout {
@@ -235,6 +277,8 @@ ScrollView {
                     secret: true
                     monospace: true
                     customCopy: true
+                    auditId: root.e.shared ? root.entryId : ""
+                    auditField: "tidligere passord"
                     onCopyRequested: Vault.copyField(root.entryId, "history." + index)
                 }
             }
@@ -253,6 +297,7 @@ ScrollView {
                     secret: modelData.secret
                     monospace: modelData.secret || modelData.multiline
                     customCopy: true
+                    auditId: root.e.shared ? root.entryId : ""
                     onCopyRequested: Vault.copyField(root.entryId, "fields." + modelData.key)
                 }
             }
@@ -271,6 +316,7 @@ ScrollView {
                     value: modelData.value
                     secret: modelData.secret
                     customCopy: true
+                    auditId: root.e.shared ? root.entryId : ""
                     onCopyRequested: Vault.copyField(root.entryId, "custom." + index)
                 }
             }
@@ -470,6 +516,33 @@ ScrollView {
                 font.pixelSize: 11
                 color: palette.placeholderText
                 text: root.e.updatedAt ? "Sist endret " + root.formatDateTime(root.e.updatedAt) : ""
+            }
+
+            // --- Historikk (felles database) ---
+            SectionHeader { text: "Historikk"; visible: root.e.shared === true }
+            Button {
+                visible: root.e.shared === true
+                text: root.auditRows === null ? "Vis hvem som har brukt oppføringen" : "Oppdater"
+                flat: true
+                onClicked: root.auditRows = Vault.auditLog(root.e.source, root.entryId, 50)
+            }
+            Repeater {
+                model: root.e.shared ? (root.auditRows || []) : []
+                delegate: Label {
+                    required property var modelData
+                    text: Qt.formatDateTime(modelData.at, "dd.MM.yyyy HH:mm") + "  ·  " + modelData.who + "  ·  "
+                          + modelData.action + (modelData.detail ? " (" + modelData.detail + ")" : "")
+                    font.pixelSize: 12
+                    color: palette.placeholderText
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                }
+            }
+            Label {
+                visible: root.e.shared === true && root.auditRows !== null && root.auditRows.length === 0
+                text: "Ingen hendelser er logget."
+                font.pixelSize: 12
+                color: palette.placeholderText
             }
         }
     }

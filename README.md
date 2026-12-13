@@ -17,6 +17,9 @@ SQL Server. Felles database for hele teamet kommer senere i fase 2 ([plan](docs/
   så alt låses opp med ett hovedpassord. Søk, hurtigsøk, Auto-Type, påminnelser og passordhelse
   virker på tvers; listen kan filtreres på database, og oppføringer kan flyttes eller kopieres
   mellom databasene.
+- **Felles database med revisjonslogg:** passord og andre hemmeligheter hentes først når en oppføring
+  åpnes, og hentingen logges av databasen selv. Visning, kopiering, Auto-Type, endring og sletting logges
+  også. «Revisjonslogg…» i ⋯-menyen viser hvem som gjorde hva og når, og hver oppføring har sin historikk.
 - **Oppføringstyper med maler:** pålogging, API/app-registrering, sertifikat, database, server og
   notat. Hver type har egne felt, og malene (f.eks. Entra ID-appregistrering) fyller inn en
   fornyelsesrutine.
@@ -159,4 +162,4 @@ assets/       ikoner og Windows-ressursfil
 Se [docs/fase2.md](docs/fase2.md). Kort fortalt: hver bruker har sin personlige database, og alle
 kobler seg i tillegg til én felles database i SQL Server, der alle ser alt. Appen kan ha flere
 databaser åpne samtidig. Steg 2a (lagringsabstraksjon), 2b (personlig database i SQL Server) og
-2c (flere databaser samtidig) er ferdige.
+2c (flere databaser samtidig) og 2d (felles database med synk og revisjonslogg) er ferdige.

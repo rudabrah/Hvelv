@@ -186,6 +186,15 @@ public:
     Q_INVOKABLE QString resolveConflict(const QVariantMap &mine, bool keepMine);
     // Medlemmer i en åpen felles database: [{id, displayName, login, fingerprint, approved, isMe, registeredAt}]
     Q_INVOKABLE QVariantList members(const QString &key);
+    // Felles database: hemmeligheter hentes ved behov (og logges). requestSecrets -> secretsReady.
+    Q_INVOKABLE bool needsSecrets(const QString &id) const;
+    Q_INVOKABLE bool secretsFailed(const QString &id) const;
+    Q_INVOKABLE bool isSharedEntry(const QString &id) const;
+    Q_INVOKABLE void requestSecrets(const QString &id);
+    Q_INVOKABLE void logReveal(const QString &id, const QString &field); // «vist» i loggen
+    // Revisjonslogg for en felles database: [{at, who, login, action, entryId, title, detail}], nyeste først.
+    Q_INVOKABLE QVariantList auditLog(const QString &key, const QString &entryId = {}, int limit = 500);
+    Q_INVOKABLE void checkSharedHealth(const QString &key); // henter alt (logges som «helsesjekk»)
     // Godkjenner bare hvis fingeravtrykket fortsatt er det brukeren har sammenlignet.
     Q_INVOKABLE bool approveMember(const QString &key, const QString &memberId, const QString &fingerprint);
     Q_INVOKABLE bool removeConnection(const QString &key); // sletter ikke selve databasen
@@ -241,6 +250,7 @@ signals:
     // mine (kartet du prøvde å lagre), theirs (nåværende, tom hvis slettet), deleted,
     // updatedBy, updatedAt, fields (navn på felt som er forskjellige)}.
     void entryConflict(const QVariantMap &info);
+    void secretsReady(const QString &id, bool ok, const QString &message);
     void synced(const QString &key, bool changed); // etter hver henting fra en SQL-database
     void importPreviewReady(const QVariantMap &preview);
     void exportFinished(bool ok, const QString &message);
@@ -301,6 +311,13 @@ private:
     void syncAll(bool manual);
     void syncSource(const QString &key, bool manual);
     bool syncSourceNow(const QString &key); // i GUI-tråden, ved konflikt
+    std::shared_ptr<hvelv::SqlStore> sharedStore(const QString &key) const; // null hvis ikke felles
+    bool useSecrets(const QString &id, const QString &action, const QString &detail = {});
+    bool ensureAllSecrets(const QString &key, const QString &action, const QString &detail = {});
+    void afterSecrets(const QString &key, const QStringList &localIds, bool many);
+    void logCopy(const QString &id, const QString &field);
+    hvelv::VaultData healthData() const;
+    QVariantList sharedHealthPending() const;
     void afterSync(const QString &key, bool dataChanged, bool membersChanged);
     void reportConflict(const QVariantMap &mine, const QString &id);
     // Åpner med opener i en arbeidstråd (passord eller nøkkelpar).
@@ -342,6 +359,8 @@ private:
     QString m_lastClipboard;
     QDate m_lastRefreshDate;
     QSet<QString> m_notified; // "id|yyyy-MM-dd"
+    QSet<QString> m_pendingSecrets; // id-er som hentes nå
+    QSet<QString> m_failedSecrets;  // henting feilet; prøves bare på nytt når brukeren ber om det
     QSystemTrayIcon *m_tray = nullptr;
     hvelv::importexport::ImportResult m_pendingImport;
     NetworkChecks *m_net = nullptr;

@@ -163,6 +163,11 @@ AppDialog {
                     onClicked: membersDialog.openFor(srcRow.modelData.key, srcRow.modelData.name)
                 }
                 Button {
+                    text: "Logg…"
+                    visible: srcRow.modelData.shared && srcRow.modelData.open
+                    onClicked: auditDialog.openFor(srcRow.modelData.key)
+                }
+                Button {
                     text: "Fjern"
                     flat: true
                     visible: !srcRow.modelData.isMain
@@ -255,6 +260,7 @@ AppDialog {
     }
 
     MembersDialog { id: membersDialog }
+    AuditLogDialog { id: auditDialog }
 
     FileDialog {
         id: openFile

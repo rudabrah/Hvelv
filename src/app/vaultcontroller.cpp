@@ -385,6 +385,8 @@ void VaultController::lock()
     m_filter->setFilter(QStringLiteral("all"));
     m_breachCounts.clear();
     m_breachesChecked = false;
+    m_pendingSecrets.clear();
+    m_failedSecrets.clear();
     m_idleTimer.stop();
     m_refreshTimer.stop();
     m_syncTimer.stop();
@@ -505,6 +507,11 @@ void VaultController::copyField(const QString &id, const QString &field)
     const Entry *e = data().entry(id);
     if (!e)
         return;
+    // Felles database: kopiering av hemmeligheter logges (brukernavn er metadata).
+    if (field != QLatin1String("username"))
+        logCopy(id, field == QLatin1String("password") ? QStringLiteral("passord")
+                    : field == QLatin1String("totp")   ? QStringLiteral("TOTP-kode")
+                                                       : field);
     if (field == QLatin1String("password"))
         copyToClipboard(e->password, true);
     else if (field == QLatin1String("username"))

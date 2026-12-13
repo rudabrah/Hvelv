@@ -767,6 +767,7 @@ void VaultController::afterSync(const QString &key, bool dataChanged, bool membe
 {
     Q_UNUSED(key)
     if (dataChanged) {
+        m_failedSecrets.clear(); // endret innhold: prøv å hente på nytt
         rebuildMerged();
         refreshModels(); // sender også sourcesChanged
         checkReminders();
@@ -793,6 +794,9 @@ QString fieldLabel(const QString &key)
 
 void VaultController::reportConflict(const QVariantMap &mine, const QString &id)
 {
+    // Deres versjon må hentes (felles database) for å kunne sammenlignes og lagres over.
+    if (needsSecrets(id))
+        useSecrets(id, QStringLiteral("konflikt"));
     const Entry *theirs = data().entry(id);
     QVariantMap info{{"id", id},
                      {"title", mine.value(QStringLiteral("title")).toString()},
@@ -816,7 +820,8 @@ void VaultController::reportConflict(const QVariantMap &mine, const QString &id)
     QStringList fields;
     if (theirs) {
         QVariantMap clean = mine;
-        for (const char *k : {"daysLeft", "expiryStatus", "contacts", "typeLabel", "source", "sourceName", "stored"})
+        for (const char *k : {"daysLeft", "expiryStatus", "contacts", "typeLabel", "source", "sourceName", "stored",
+                              "shared", "secretsLoaded"})
             clean.remove(QString::fromLatin1(k));
         const QJsonObject a = Entry::fromJson(QJsonObject::fromVariantMap(clean)).toJson(false);
         const QJsonObject b = theirs->toJson(false);
@@ -865,11 +870,14 @@ QString VaultController::resolveConflict(const QVariantMap &mine, bool keepMine)
 
 QString VaultController::copyEntryTo(const QString &id, const QString &targetKey, bool move)
 {
-    const Entry *found = data().entry(id);
     const Source *target = source(targetKey);
     const QString fromKey = sourceKeyOf(id);
-    if (!found || !target || !target->store || fromKey == targetKey)
+    if (!data().entry(id) || !target || !target->store || fromKey == targetKey)
         return {};
+    // Fra en felles database: hemmelighetene hentes (og logges) før de kopieres ut.
+    if (!useSecrets(id, move ? QStringLiteral("flyttet ut") : QStringLiteral("kopiert ut"), target->name))
+        return {};
+    const Entry *found = data().entry(id);
     const Entry original = *found;
 
     Entry copy = original;

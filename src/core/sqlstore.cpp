@@ -134,8 +134,9 @@ Result run(QSqlQuery &q, const QString &sql, const QVariantList &args = {})
     if (!q.prepare(sql))
         return sqlFailure(q.lastError());
     for (const auto &a : args) {
-        // En null-QString blir NULL i SQL; tekstkolonnene skal ha tom tekst.
-        if (a.typeId() == QMetaType::QString && a.toString().isNull())
+        // En tom QString uten innhold blir NULL i SQL; tekstkolonnene skal ha tom tekst.
+        // En eksplisitt null-verdi (QVariant(QMetaType::fromType<QString>())) blir NULL.
+        if (a.typeId() == QMetaType::QString && !a.isNull() && a.toString().isNull())
             q.addBindValue(QStringLiteral(""));
         else
             q.addBindValue(a);
@@ -179,7 +180,8 @@ QByteArray compact(const QJsonObject &o)
 }
 
 // Klartekstkolonnene til en oppføring i fast form (QJsonObject sorterer nøklene).
-QJsonObject entryMeta(const Entry &e)
+// Versjon 1 (skjema 1): uten URL, brukernavn og tagger.
+QJsonObject entryMetaV1(const Entry &e)
 {
     return {{"id", e.id},
             {"type", e.type},
@@ -193,9 +195,23 @@ QJsonObject entryMeta(const Entry &e)
             {"reminderChannel", reminderChannelToString(e.reminderChannel)}};
 }
 
+QJsonObject entryMeta(const Entry &e)
+{
+    QJsonObject o = entryMetaV1(e);
+    o.insert(QStringLiteral("url"), e.url);
+    o.insert(QStringLiteral("username"), e.username);
+    o.insert(QStringLiteral("tags"), QJsonArray::fromStringList(e.tags));
+    return o;
+}
+
+QByteArray entryAdV1(const QByteArray &dbId, int gen, const Entry &e)
+{
+    return adPrefix("hvelv-entry-v1", dbId, gen) + compact(entryMetaV1(e));
+}
+
 QByteArray entryAd(const QByteArray &dbId, int gen, const Entry &e)
 {
-    return adPrefix("hvelv-entry-v1", dbId, gen) + compact(entryMeta(e));
+    return adPrefix("hvelv-entry-v2", dbId, gen) + compact(entryMeta(e));
 }
 
 QByteArray contactAd(const QByteArray &dbId, int gen, const Contact &c)
@@ -220,7 +236,8 @@ QJsonObject entrySecretPart(const Entry &e)
 {
     QJsonObject o = e.toJson(false);
     for (const char *key : {"id", "type", "title", "customer", "system", "environment", "owner", "expiresAt",
-                            "reminderDays", "reminderChannel", "contactIds", "attachments", "createdAt", "updatedAt"})
+                            "reminderDays", "reminderChannel", "contactIds", "attachments", "createdAt", "updatedAt",
+                            "url", "username", "tags"})
         o.remove(QLatin1String(key));
     return o;
 }
@@ -385,6 +402,134 @@ QByteArray readChangeToken(const QSqlDatabase &db)
     return QByteArray("t1|") + q.value(0).toByteArray().toHex() + '|' + q.value(1).toByteArray().toHex() + '|'
            + q.value(2).toByteArray().toHex();
 }
+
+// Klartekstkolonnene fra hv.ListEntries / hv.GetEntrySecrets som JSON (samme nøkler som Entry).
+QJsonObject entryColumns(const QSqlQuery &q)
+{
+    return {{"id", q.value(0).toString()},
+            {"type", q.value(1).toString()},
+            {"title", q.value(2).toString()},
+            {"customer", q.value(3).toString()},
+            {"system", q.value(4).toString()},
+            {"environment", q.value(5).toString()},
+            {"owner", q.value(6).toString()},
+            {"expiresAt", q.value(7).isNull() ? QString() : q.value(7).toDate().toString(Qt::ISODate)},
+            {"reminderDays", q.value(8).toInt()},
+            {"reminderChannel", q.value(9).toString()},
+            {"url", q.value(15).toString()},
+            {"username", q.value(16).toString()},
+            {"tags", QJsonDocument::fromJson(q.value(17).toString().toUtf8()).array()}};
+}
+
+// Oppføring fra kolonnene og det dekrypterte innholdet.
+Entry entryFrom(const QJsonObject &cols, const QByteArray &plain)
+{
+    QJsonObject o = QJsonDocument::fromJson(plain).object();
+    for (auto it = cols.constBegin(); it != cols.constEnd(); ++it)
+        o.insert(it.key(), it.value());
+    return Entry::fromJson(o);
+}
+
+QString tagsJson(const QStringList &tags)
+{
+    return QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(tags)).toJson(QJsonDocument::Compact));
+}
+
+QVariant nullText(const QString &s)
+{
+    return s.isEmpty() ? QVariant(QMetaType::fromType<QString>()) : QVariant(s);
+}
+
+Result writeAudit(const QSqlDatabase &db, const QString &memberId, const QString &action,
+                  const QString &entryId = {}, const QString &detail = {})
+{
+    QSqlQuery q(db);
+    return run(q, QStringLiteral("EXEC hv.LogEvent @MemberId = ?, @Action = ?, @EntryId = ?, @Detail = ?"),
+               {memberId, action, nullText(entryId), nullText(detail.left(200))});
+}
+
+// Skjema 1 -> 2: nye kolonner og prosedyrer, og URL/brukernavn/tagger flyttes ut av det krypterte
+// innholdet (nytt AD). Alt i én transaksjon. Krever eierrettigheter til databasen.
+Result upgradeSchema(const QSqlDatabase &conn, Meta &meta, const QByteArray &key, bool shared)
+{
+    if (meta.schemaVersion >= SqlStore::SchemaVersion)
+        return {};
+    QStringList batches = scriptBatches(QStringLiteral(":/sql/v2.sql"));
+    if (shared)
+        batches += scriptBatches(QStringLiteral(":/sql/shared_v2.sql"));
+    if (batches.isEmpty())
+        return {Error::Io, QStringLiteral("Fant ikke databaseskjemaet i programmet.")};
+
+    QSqlDatabase db = conn;
+    if (!db.transaction())
+        return sqlFailure(db.lastError());
+    const auto fail = [&](const Result &r) {
+        db.rollback();
+        return r;
+    };
+    for (const QString &batch : std::as_const(batches)) {
+        QSqlQuery b(db);
+        if (!b.exec(batch))
+            return fail({Error::UnsupportedVersion,
+                         QStringLiteral("Databasen må oppgraderes til den nye versjonen av Hvelv, men du har ikke "
+                                        "rettighet til det (%1). Be den som eier databasen om å åpne den i den nye "
+                                        "versjonen først.").arg(cleanMessage(b.lastError()))});
+    }
+
+    struct Row
+    {
+        QJsonObject cols;
+        int gen = 0;
+        QByteArray payload;
+    };
+    QList<Row> rows;
+    {
+        QSqlQuery q(db);
+        if (Result r = run(q, QStringLiteral(
+                "SELECT EntryId, EntryType, Title, Customer, SystemName, Environment, Owner, ExpiresAt, "
+                "ReminderDays, ReminderChannel, KeyGeneration, Payload FROM hv.Entries "
+                "WHERE IsDeleted = 0 AND PayloadVersion = 1"));
+            !r.ok())
+            return fail(r);
+        while (q.next()) {
+            Row row;
+            row.cols = {{"id", q.value(0).toString()},
+                        {"type", q.value(1).toString()},
+                        {"title", q.value(2).toString()},
+                        {"customer", q.value(3).toString()},
+                        {"system", q.value(4).toString()},
+                        {"environment", q.value(5).toString()},
+                        {"owner", q.value(6).toString()},
+                        {"expiresAt", q.value(7).isNull() ? QString() : q.value(7).toDate().toString(Qt::ISODate)},
+                        {"reminderDays", q.value(8).toInt()},
+                        {"reminderChannel", q.value(9).toString()}};
+            row.gen = q.value(10).toInt();
+            row.payload = q.value(11).toByteArray();
+            rows << row;
+        }
+    }
+    for (const Row &row : std::as_const(rows)) {
+        const Entry columnsOnly = Entry::fromJson(row.cols);
+        const auto plain = unpackOpen(key, entryAdV1(meta.databaseId, row.gen, columnsOnly), row.payload);
+        if (!plain)
+            continue; // endret utenom Hvelv: blir stående som versjon 1 og avvises ved lesing
+        const Entry full = entryFrom(row.cols, *plain);
+        const QByteArray payload =
+            pack(crypto::seal(key, entryAd(meta.databaseId, row.gen, full), compact(entrySecretPart(full))));
+        QSqlQuery u(db);
+        if (Result r = run(u, QStringLiteral("UPDATE hv.Entries SET Url = ?, Username = ?, Tags = ?, Payload = ?, "
+                                             "PayloadVersion = 2 WHERE EntryId = ?"),
+                           {full.url, full.username, tagsJson(full.tags), payload, full.id});
+            !r.ok())
+            return fail(r);
+    }
+    if (Result r = setMeta(db, QStringLiteral("SchemaVersion"), QString::number(SqlStore::SchemaVersion)); !r.ok())
+        return fail(r);
+    if (!db.commit())
+        return fail(sqlFailure(db.lastError()));
+    meta.schemaVersion = SqlStore::SchemaVersion;
+    return {};
+}
 } // namespace
 
 // ---- SqlLocation ----------------------------------------------------------------------------
@@ -444,7 +589,8 @@ SqlStore::~SqlStore()
 SqlStore::OpenResult SqlStore::create(const SqlLocation &location, const QByteArray &masterPassword,
                                       const crypto::KdfParams &params)
 {
-    return createDatabase(location, KindPersonal, {QStringLiteral(":/sql/v1.sql"), QStringLiteral(":/sql/sync.sql")},
+    return createDatabase(location, KindPersonal,
+                          {QStringLiteral(":/sql/v1.sql"), QStringLiteral(":/sql/sync.sql"), QStringLiteral(":/sql/v2.sql")},
                           [&](QSqlDatabase &db, SqlStore &store) {
                               return writeKeyMeta(db, store.m_databaseId, store.m_key, masterPassword, params);
                           });
@@ -594,6 +740,10 @@ SqlStore::OpenResult SqlStore::open(const SqlLocation &location, const QByteArra
     store->m_key = *key;
     store->m_keyGeneration = meta.keyGeneration;
     ensureSyncProcedures(db);
+    if (Result r = upgradeSchema(db, meta, store->m_key, false); !r.ok()) {
+        out.result = r;
+        return out;
+    }
     store->m_token = readChangeToken(db);
     if (Result r = store->loadContent(db, meta.settings, store->m_data, store->m_entryRowVer,
                                       store->m_contactRowVer, out.rejected);
@@ -686,30 +836,29 @@ VaultStore::Result SqlStore::loadContent(const QSqlDatabase &db, const QByteArra
         if (Result r = run(q, QStringLiteral("EXEC hv.ListEntries")); !r.ok()) {
             return r;
         }
+        const bool shared = isShared();
         while (q.next()) {
-            QJsonObject cols{{"id", q.value(0).toString()},
-                             {"type", q.value(1).toString()},
-                             {"title", q.value(2).toString()},
-                             {"customer", q.value(3).toString()},
-                             {"system", q.value(4).toString()},
-                             {"environment", q.value(5).toString()},
-                             {"owner", q.value(6).toString()},
-                             {"expiresAt", q.value(7).isNull() ? QString() : q.value(7).toDate().toString(Qt::ISODate)},
-                             {"reminderDays", q.value(8).toInt()},
-                             {"reminderChannel", q.value(9).toString()}};
+            const QJsonObject cols = entryColumns(q);
             const int gen = q.value(10).toInt();
             const Entry columnsOnly = Entry::fromJson(cols);
-            const auto plain = gen == m_keyGeneration
+            if (shared) {
+                // Hemmelighetene hentes ved behov (fetchSecrets), og loggføres da.
+                Entry e = columnsOnly;
+                e.createdAt = utc(q.value(12));
+                e.updatedAt = utc(q.value(13));
+                e.contactIds = links.value(e.id);
+                data.entries << e;
+                entryRowVer.insert(e.id, q.value(14).toByteArray());
+                continue;
+            }
+            const auto plain = gen == m_keyGeneration && q.value(18).toInt() == 2
                 ? unpackOpen(k, entryAd(dbId, gen, columnsOnly), q.value(11).toByteArray())
                 : std::nullopt;
             if (!plain || badAttachments.contains(columnsOnly.id)) {
                 rejected << columnsOnly.title;
                 continue;
             }
-            QJsonObject o = QJsonDocument::fromJson(*plain).object();
-            for (auto it = cols.constBegin(); it != cols.constEnd(); ++it)
-                o.insert(it.key(), it.value());
-            Entry e = Entry::fromJson(o);
+            Entry e = entryFrom(cols, *plain);
             e.createdAt = utc(q.value(12));
             e.updatedAt = utc(q.value(13));
             e.contactIds = links.value(e.id);
@@ -754,27 +903,39 @@ VaultStore::Result SqlStore::apply(const ChangeSet &changes)
             contactVers.insert(c.id, q.value(0).toByteArray());
     }
 
+    // Felles database: en oppføring kan bare lagres når hemmelighetene er hentet, ellers ville
+    // lagringen tømme dem.
+    if (isShared())
+        for (const Entry &e : changes.upsertEntries)
+            if (m_entryRowVer.contains(e.id) && !m_secretsLoaded.contains(e.id))
+                return fail({Error::Io, QStringLiteral("Oppføringen må åpnes før den kan endres.")});
+
     for (const Entry &original : changes.upsertEntries) {
         const Entry e = normalized(original);
         const QByteArray secret = compact(entrySecretPart(e));
+        const bool isNew = !m_entryRowVer.contains(e.id);
         {
             QSqlQuery q(db);
             const Result r = run(q,
                 QStringLiteral("EXEC hv.SaveEntry @EntryId = ?, @EntryType = ?, @Title = ?, @Customer = ?, "
                                "@SystemName = ?, @Environment = ?, @Owner = ?, @ExpiresAt = ?, @ReminderDays = ?, "
                                "@ReminderChannel = ?, @KeyGeneration = ?, @Payload = ?, @CreatedAt = ?, "
-                               "@UpdatedAt = ?, @ExpectedRowVer = ?"),
+                               "@UpdatedAt = ?, @ExpectedRowVer = ?, @Url = ?, @Username = ?, @Tags = ?"),
                 {e.id, e.type, e.title, e.customer, e.system, e.environment, e.owner, nullable(e.expiresAt),
                  e.reminderDays, reminderChannelToString(e.reminderChannel), m_keyGeneration,
                  pack(crypto::seal(m_key, entryAd(m_databaseId, m_keyGeneration, e), secret)),
                  (e.createdAt.isValid() ? e.createdAt : QDateTime::currentDateTimeUtc()).toUTC(),
                  (e.updatedAt.isValid() ? e.updatedAt : QDateTime::currentDateTimeUtc()).toUTC(),
-                 nullable(m_entryRowVer.value(e.id))});
+                 nullable(m_entryRowVer.value(e.id)), e.url, e.username, tagsJson(e.tags)});
             if (!r.ok())
                 return fail(r);
             if (q.next())
                 entryVers.insert(e.id, q.value(0).toByteArray());
         }
+        if (isShared())
+            if (Result r = writeAudit(db, m_memberId, isNew ? QStringLiteral("opprettet") : QStringLiteral("endret"), e.id);
+                !r.ok())
+                return fail(r);
         {
             QSqlQuery q(db);
             const QString ids = QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(e.contactIds)).toJson(QJsonDocument::Compact));
@@ -814,6 +975,9 @@ VaultStore::Result SqlStore::apply(const ChangeSet &changes)
         const QByteArray ver = entryVers.contains(id) ? entryVers.value(id) : m_entryRowVer.value(id);
         if (Result r = run(q, QStringLiteral("EXEC hv.DeleteEntry @EntryId = ?, @ExpectedRowVer = ?"), {id, nullable(ver)}); !r.ok())
             return fail(r);
+        if (isShared())
+            if (Result r = writeAudit(db, m_memberId, QStringLiteral("slettet"), id); !r.ok())
+                return fail(r);
     }
 
     for (const QString &id : changes.deleteContactIds) {
@@ -842,10 +1006,15 @@ VaultStore::Result SqlStore::apply(const ChangeSet &changes)
         m_entryRowVer.insert(it.key(), it.value());
     for (auto it = contactVers.constBegin(); it != contactVers.constEnd(); ++it)
         m_contactRowVer.insert(it.key(), it.value());
-    for (const auto &id : changes.deleteEntryIds)
+    for (const auto &id : changes.deleteEntryIds) {
         m_entryRowVer.remove(id);
+        m_secretsLoaded.remove(id);
+    }
     for (const auto &id : changes.deleteContactIds)
         m_contactRowVer.remove(id);
+    // Det vi nettopp lagret, har vi hele innholdet til.
+    for (const auto &e : changes.upsertEntries)
+        m_secretsLoaded.insert(e.id);
     return {};
 }
 
@@ -928,13 +1097,6 @@ Result readMembers(const QSqlDatabase &db, QList<MemberRow> &rows)
     return {};
 }
 
-Result logEvent(const QSqlDatabase &db, const QString &memberId, const QString &action, const QString &entryId = {})
-{
-    QSqlQuery q(db);
-    return run(q, QStringLiteral("EXEC hv.LogEvent @MemberId = ?, @Action = ?, @EntryId = ?"),
-               {memberId, action, entryId.isEmpty() ? QVariant(QMetaType::fromType<QString>()) : QVariant(entryId)});
-}
-
 SharedIdentity newIdentity()
 {
     const crypto::KeyPair kp = crypto::generateKeyPair();
@@ -967,7 +1129,8 @@ SqlStore::OpenResult SqlStore::createShared(const SqlLocation &location, const Q
     const QString name = displayNameOr(displayName);
     OpenResult out = createDatabase(
         location, KindShared,
-        {QStringLiteral(":/sql/v1.sql"), QStringLiteral(":/sql/sync.sql"), QStringLiteral(":/sql/shared.sql")},
+        {QStringLiteral(":/sql/v1.sql"), QStringLiteral(":/sql/sync.sql"), QStringLiteral(":/sql/shared.sql"),
+         QStringLiteral(":/sql/v2.sql"), QStringLiteral(":/sql/shared_v2.sql")},
         [&](QSqlDatabase &db, SqlStore &store) -> Result {
             // Første medlem: registreres og godkjennes av seg selv i samme transaksjon.
             QSqlQuery reg(db);
@@ -1098,6 +1261,10 @@ SqlStore::OpenResult SqlStore::openShared(const SqlLocation &location, const Sha
     for (const auto &row : std::as_const(rows))
         store->m_members << row.member;
     ensureSyncProcedures(db);
+    if (Result r = upgradeSchema(db, meta, store->m_key, true); !r.ok()) {
+        out.result = r;
+        return out;
+    }
     store->m_token = readChangeToken(db);
     if (Result r = store->loadContent(db, meta.settings, store->m_data, store->m_entryRowVer,
                                       store->m_contactRowVer, out.rejected);
@@ -1105,7 +1272,7 @@ SqlStore::OpenResult SqlStore::openShared(const SqlLocation &location, const Sha
         out.result = r;
         return out;
     }
-    logEvent(db, identity.memberId, QStringLiteral("åpnet")); // feil her stopper ikke åpningen
+    writeAudit(db, identity.memberId, QStringLiteral("koblet til")); // feil her stopper ikke åpningen
     out.store = std::move(store);
     return out;
 }
@@ -1247,11 +1414,154 @@ SqlStore::Adopted SqlStore::adopt(Snapshot &&s, quint64 basedOn)
     // henter på nytt, siden token ikke oppdateres.
     if (!s.changed || basedOn != m_applyCount)
         return out;
+    if (isShared()) {
+        // Hentede hemmeligheter beholdes for oppføringer som ikke er endret siden.
+        QSet<QString> keep;
+        for (Entry &e : s.data.entries) {
+            const Entry *old = m_data.entry(e.id);
+            if (!old || !m_secretsLoaded.contains(e.id) || s.entryRowVer.value(e.id) != m_entryRowVer.value(e.id))
+                continue;
+            const QStringList contacts = e.contactIds;
+            e = *old;
+            e.contactIds = contacts;
+            keep.insert(e.id);
+        }
+        m_secretsLoaded = keep;
+    }
     out.data = !sameData(s.data, m_data);
     m_data = std::move(s.data);
     m_entryRowVer = std::move(s.entryRowVer);
     m_contactRowVer = std::move(s.contactRowVer);
     m_token = s.token;
+    return out;
+}
+
+// ---- Hemmeligheter ved behov og revisjonslogg ------------------------------------------------
+
+bool SqlStore::hasSecrets(const QString &entryId) const
+{
+    return !isShared() || m_secretsLoaded.contains(entryId);
+}
+
+SqlStore::SecretFetch SqlStore::fetchSecrets(const QString &entryId, const QString &action, const QString &detail) const
+{
+    SecretFetch f;
+    if (!isShared()) {
+        f.result = {Error::UnsupportedVersion, QStringLiteral("Bare felles databaser henter hemmeligheter ved behov.")};
+        return f;
+    }
+    Connection conn(m_location.odbcConnectionString());
+    if (!conn.isOpen()) {
+        f.result = connectFailure(conn, m_location);
+        return f;
+    }
+    QSqlQuery q(conn.db());
+    if (Result r = run(q, QStringLiteral("EXEC hv.GetEntrySecrets @MemberId = ?, @Action = ?, @EntryId = ?, @Detail = ?"),
+                       {m_memberId, action, nullText(entryId), nullText(detail.left(200))});
+        !r.ok()) {
+        f.result = r;
+        return f;
+    }
+    struct Row
+    {
+        QJsonObject cols;
+        int gen = 0;
+        int payloadVersion = 0;
+        QByteArray payload;
+        QDateTime createdAt;
+        QDateTime updatedAt;
+        QByteArray rowVer;
+    };
+    QList<Row> rows;
+    while (q.next())
+        rows << Row{entryColumns(q), q.value(10).toInt(), q.value(18).toInt(), q.value(11).toByteArray(),
+                    utc(q.value(12)), utc(q.value(13)), q.value(14).toByteArray()};
+    QHash<QString, QList<Attachment>> attachments;
+    QSet<QString> badAttachments;
+    if (q.nextResult()) {
+        while (q.next()) {
+            const QString id = q.value(0).toString();
+            const QString owner = q.value(1).toString();
+            const int gen = q.value(2).toInt();
+            const auto plain = gen == m_keyGeneration
+                ? unpackOpen(m_key, attachmentAd(m_databaseId, gen, id, owner), q.value(3).toByteArray())
+                : std::nullopt;
+            Attachment a = plain ? Attachment::fromJson(QJsonDocument::fromJson(*plain).object()) : Attachment{};
+            if (!plain || a.id != id) {
+                badAttachments.insert(owner);
+                continue;
+            }
+            attachments[owner] << a;
+        }
+    }
+    for (const Row &row : std::as_const(rows)) {
+        const Entry columnsOnly = Entry::fromJson(row.cols);
+        const auto plain = row.gen == m_keyGeneration && row.payloadVersion == 2
+            ? unpackOpen(m_key, entryAd(m_databaseId, row.gen, columnsOnly), row.payload)
+            : std::nullopt;
+        if (!plain || badAttachments.contains(columnsOnly.id)) {
+            f.rejected << columnsOnly.title;
+            continue;
+        }
+        Entry e = entryFrom(row.cols, *plain);
+        e.createdAt = row.createdAt;
+        e.updatedAt = row.updatedAt;
+        e.attachments = attachments.value(e.id);
+        f.entries << e;
+        f.rowVer.insert(e.id, row.rowVer);
+    }
+    return f;
+}
+
+QStringList SqlStore::adoptSecrets(SecretFetch &&fetched)
+{
+    QStringList ids;
+    if (!fetched.result.ok())
+        return ids;
+    for (Entry &e : fetched.entries) {
+        auto it = std::find_if(m_data.entries.begin(), m_data.entries.end(), [&](const Entry &x) { return x.id == e.id; });
+        if (it == m_data.entries.end())
+            continue; // ny siden listen ble hentet: kommer med neste synk
+        e.contactIds = it->contactIds; // koblingene følger ikke med hentingen
+        *it = std::move(e);
+        m_entryRowVer.insert(it->id, fetched.rowVer.value(it->id));
+        m_secretsLoaded.insert(it->id);
+        ids << it->id;
+    }
+    return ids;
+}
+
+VaultStore::Result SqlStore::logEvent(const QString &action, const QString &entryId, const QString &detail) const
+{
+    if (!isShared())
+        return {};
+    Connection conn(m_location.odbcConnectionString());
+    if (!conn.isOpen())
+        return connectFailure(conn, m_location);
+    return writeAudit(conn.db(), m_memberId, action, entryId, detail);
+}
+
+QList<SqlStore::AuditRow> SqlStore::auditLog(const QString &entryId, int limit, Result *error) const
+{
+    QList<AuditRow> out;
+    Result r;
+    if (!isShared()) {
+        r = {Error::UnsupportedVersion, QStringLiteral("Bare felles databaser har revisjonslogg.")};
+    } else {
+        Connection conn(m_location.odbcConnectionString());
+        if (!conn.isOpen()) {
+            r = connectFailure(conn, m_location);
+        } else {
+            QSqlQuery q(conn.db());
+            r = run(q, QStringLiteral("EXEC hv.ListAuditLog @EntryId = ?, @Top = ?"),
+                    {nullText(entryId), qBound(1, limit, 5000)});
+            while (r.ok() && q.next())
+                out << AuditRow{utc(q.value(0)), q.value(1).toString(), q.value(2).toString(), q.value(3).toString(),
+                                q.value(4).toString(), q.value(5).toString(), q.value(6).toString(), q.value(7).toString()};
+        }
+    }
+    if (error)
+        *error = r;
     return out;
 }
 

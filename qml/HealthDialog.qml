@@ -94,6 +94,30 @@ AppDialog {
                 }
             }
 
+            // --- Felles databaser: hemmeligheter hentes ved behov ---
+            Repeater {
+                model: dialog.report.sharedPending || []
+                delegate: RowLayout {
+                    id: pendingRow
+                    required property var modelData
+                    Layout.fillWidth: true
+                    Label {
+                        text: "«" + pendingRow.modelData.name + "»: " + pendingRow.modelData.count
+                              + (pendingRow.modelData.count === 1 ? " oppføring er" : " oppføringer er")
+                              + " ikke med, fordi passordene i en felles database bare hentes ved behov. "
+                              + "Sjekken henter alle og logges i databasen."
+                        wrapMode: Text.WordWrap
+                        color: palette.placeholderText
+                        font.pixelSize: 12
+                        Layout.fillWidth: true
+                    }
+                    Button {
+                        text: "Sjekk fellesdatabasen"
+                        onClicked: Vault.checkSharedHealth(pendingRow.modelData.key)
+                    }
+                }
+            }
+
             // --- Lekkasjesjekk ---
             SectionHeader { text: "Sjekk mot kjente datalekkasjer" }
             Label {
